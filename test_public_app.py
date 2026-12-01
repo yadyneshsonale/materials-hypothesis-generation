@@ -1,0 +1,105 @@
+"""Tests for the public site (public_app/app.py): sign-in, run ownership, one run per user, ratings. No API calls."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+_TMP = tempfile.TemporaryDirectory()
+_ENV = dict(os.environ)
+os.environ.update(MHG_SHARED_PASSWORD="pw-test", MHG_ADMIN_PASSWORD="admin-test", MHG_SECRET="s" * 32,
+                  MHG_DATA_DIR=_TMP.name, MHG_MAX_PARALLEL_RUNS="2")
+_SPEC = importlib.util.spec_from_file_location("public_app_server",
+                                               Path(__file__).resolve().parent / "public_app" / "app.py")
+PA = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(PA)
+os.environ.clear()
+os.environ.update(_ENV)  # the app sets TRAPI defaults (instances, limits) that other test modules must not see
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+RELEASE = threading.Event()
+
+
+def fake_run(query, cutoff, n_papers, max_rounds, emit):  # noqa: ANN001, ANN201
+    assert cutoff is None  # production: no knowledge cutoff
+    emit({"type": "stage", "stage": "plan", "text": "planning"})
+    emit({"type": "papers", "papers": [{"pmcid": "PMC1", "title": "t"}], "retrieval": {"found": 1}})
+    emit({"type": "call", "n": 1, "role": "generator", "model": "m", "paper": "PMC1", "seconds": 1, "summary": "s",
+          "input": {"q": query}, "output": {"hypotheses": []}, "system": "sys"})
+    RELEASE.wait(10)
+    return {"final": {"hypothesis": "H"}, "ranked": [], "papers": [], "per_paper": [{"paper": "PMC1", "rounds": [1]}],
+            "calls": 1, "minutes": 0.1, "tokens": {"prompt": 10, "completion": 5}}
+
+
+PA.RUNNER = fake_run
+QUESTION = "How can the creep resistance of a refractory high-entropy alloy be improved at 1200 C?"
+
+
+def login(client: TestClient, email: str, password: str = "pw-test", ip: str = "1.1.1.1") -> str:
+    return client.post("/login", data={"name": "N", "email": email, "password": password, "consent": "on"},
+                       headers={"x-forwarded-for": ip}).text
+
+
+def wait_status(client: TestClient, rid: str, status: str) -> dict:
+    for _ in range(100):
+        job = client.get(f"/api/runs/{rid}").json()
+        if job["status"] == status:
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"run {rid} never reached {status}: {job['status']}")
+
+
+class PublicAppTests(unittest.TestCase):
+    def test_sign_in_needs_the_shared_password_and_locks_out_after_ten_failures(self) -> None:
+        with TestClient(PA.app) as client:
+            self.assertIn("Wrong password", login(client, "a@x.org", "nope", ip="9.9.9.9"))
+            self.assertEqual(client.get("/api/me").status_code, 401)
+            for _ in range(9):
+                login(client, "a@x.org", "nope", ip="9.9.9.9")
+            self.assertIn("Too many failed attempts", login(client, "a@x.org", ip="9.9.9.9"))
+            login(client, "a@x.org", ip="8.8.8.8")
+            me = client.get("/api/me").json()
+            self.assertEqual(me["email"], "a@x.org")
+            self.assertEqual(set(me["rating"]), {"plausibility", "testability", "usefulness", "novelty"})
+
+    def test_runs_are_private_one_at_a_time_and_ratings_are_appended(self) -> None:
+        RELEASE.clear()
+        with TestClient(PA.app) as alice, TestClient(PA.app) as bob:
+            login(alice, "alice@x.org")
+            login(bob, "bob@x.org", ip="2.2.2.2")
+            self.assertEqual(alice.post("/api/runs", json={"query": "too short"}).status_code, 400)
+            self.assertEqual(alice.post("/api/runs", json={"query": QUESTION, "n_papers": 11}).status_code, 400)
+            rid = alice.post("/api/runs", json={"query": QUESTION}).json()["id"]
+            self.assertEqual(alice.post("/api/runs", json={"query": QUESTION}).status_code, 409)
+            job = wait_status(alice, rid, "running")
+            self.assertEqual((job["n_papers"], job["max_rounds"]), (6, 5))  # the "fast" defaults
+            self.assertEqual(bob.get(f"/api/runs/{rid}").status_code, 404)
+            self.assertEqual(alice.post(f"/api/runs/{rid}/rating", json={}).status_code, 400)  # not finished
+            RELEASE.set()
+            job = wait_status(alice, rid, "done")
+            call = next(e for e in job["events"] if e["type"] == "call")
+            self.assertNotIn("output", call)  # the light list; the full call is fetched on demand
+            self.assertEqual(alice.get(f"/api/runs/{rid}/events/{call['seq']}").json()["system"], "sys")
+            self.assertEqual(bob.get(f"/api/runs/{rid}/events/{call['seq']}").status_code, 404)
+            self.assertEqual(job["result"]["per_paper"], [{"paper": "PMC1", "title": None, "grade": None,
+                                                          "n_rounds": None, "n_accepted": None}])
+            scores = {"plausibility": 4, "testability": 3, "usefulness": 5, "novelty": 2}
+            self.assertEqual(alice.post(f"/api/runs/{rid}/rating", json={**scores, "novelty": 6}).status_code, 400)
+            self.assertEqual(bob.post(f"/api/runs/{rid}/rating", json=scores).status_code, 404)
+            self.assertEqual(alice.post(f"/api/runs/{rid}/rating", json=scores).status_code, 200)
+            self.assertEqual(alice.post(f"/api/runs/{rid}/rating", json={**scores, "novelty": 3}).status_code, 200)
+            self.assertEqual(alice.get(f"/api/runs/{rid}").json()["rating"]["novelty"], 3)
+            self.assertEqual(PA.q1("SELECT COUNT(*) c FROM ratings WHERE run_id=?", rid)["c"], 2)
+            runs = alice.get("/api/runs").json()
+            self.assertEqual((runs[0]["final"], runs[0]["rated"]), ("H", True))
+            self.assertEqual(bob.get("/api/runs").json(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

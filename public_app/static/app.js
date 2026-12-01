@@ -1,0 +1,302 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const FIELDS = [["hypothesis", "Hypothesis"], ["material_initial_state", "Starting material"], ["intervention", "Intervention"],
+  ["conditions", "Conditions"], ["structural_mediator", "Structural mediator"], ["mechanism", "Mechanism"],
+  ["predicted_outcome", "Predicted outcome"], ["baseline", "Baseline"], ["boundary", "Boundary"], ["uncertainty", "Uncertainty"]];
+let ME = null, current = null, events = [], papersById = {}, lastJob = null, pollGen = 0;
+const detailCache = {};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {credentials: "same-origin", ...opts});
+  if (res.status === 401) { location.href = "/login"; throw new Error("not signed in"); }
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch (e) { /* not JSON */ }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+const post = (path, body) => api(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+const fmt = s => s ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : "–";
+const when = t => t ? new Date(t * 1000).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "";
+
+// ------------------------------------------------------------------ setup
+async function init() {
+  ME = await api("/api/me");
+  $("who").textContent = ME.name;
+  $("until").textContent = ME.until ? `open until ${ME.until}` : "";
+  document.querySelectorAll(".m-agents").forEach(e => e.textContent = ME.models.agents);
+  document.querySelectorAll(".m-screen").forEach(e => e.textContent = ME.models.screen);
+  const chips = ME.samples.map(s => `<span class="chip" title="${esc(s)}">${esc(s)}</span>`).join("");
+  $("samples").innerHTML = chips; $("helpSamples").innerHTML = chips;
+  document.querySelectorAll(".chip").forEach(c => c.onclick = () => {
+    if (current) newQuestion();
+    $("query").value = c.title; $("help").hidden = true; showTab("ask");
+  });
+  $("n").max = ME.limits.n_papers[1]; $("r").max = ME.limits.max_rounds[1];
+  $("n").value = ME.limits.n_papers[2]; $("r").value = ME.limits.max_rounds[2];
+  buildRatingForm();
+  estimate();
+  if (!ME.welcomed) $("help").hidden = false;
+  const fromHash = location.hash.length > 1 ? location.hash.slice(1) : null;
+  if (fromHash) openRun(fromHash);
+  else {
+    const runs = await api("/api/runs");
+    const active = runs.find(r => ["queued", "running"].includes(r.status));
+    if (active) openRun(active.id);
+  }
+}
+
+function showTab(name) {
+  $("askView").hidden = name !== "ask"; $("sessionsView").hidden = name !== "sessions";
+  $("tabAsk").classList.toggle("active", name === "ask"); $("tabSessions").classList.toggle("active", name === "sessions");
+  if (name === "sessions") loadSessions();
+}
+$("tabAsk").onclick = () => showTab("ask");
+$("tabSessions").onclick = () => showTab("sessions");
+$("helpLink").onclick = e => { e.preventDefault(); $("help").hidden = false; };
+$("closeHelp").onclick = () => { $("help").hidden = true; if (!ME.welcomed) { ME.welcomed = true; post("/api/welcome", {}); } };
+$("help").onclick = e => { if (e.target === $("help")) $("closeHelp").onclick(); };
+document.querySelectorAll("[data-preset]").forEach(b => b.onclick = () => {
+  const [n, r] = b.dataset.preset.split(","); $("n").value = n; $("r").value = r; estimate();
+});
+const estimate = () => {
+  const n = +$("n").value || 6, r = +$("r").value || 5;
+  $("estimate").textContent = `about ${Math.round(6 + r * 0.8 + n * 0.2)}–${Math.round(10 + r * 2 + n * 0.5)} min`;
+};
+$("n").oninput = $("r").oninput = estimate;
+
+// ------------------------------------------------------------------ runs
+$("go").onclick = async () => {
+  const body = {query: $("query").value.trim(), n_papers: +$("n").value, max_rounds: +$("r").value};
+  if (body.query.length < 20) { alert("Please write a full research question (at least 20 characters)."); return; }
+  $("go").disabled = true;
+  try { const {id} = await post("/api/runs", body); openRun(id); }
+  catch (e) { alert("Could not start: " + e.message); $("go").disabled = false; }
+};
+$("new").onclick = () => newQuestion();
+
+function setFormLocked(locked) {
+  $("query").readOnly = locked; $("n").disabled = $("r").disabled = locked;
+  $("go").hidden = locked; $("go").disabled = false; $("new").hidden = !locked;
+  document.querySelectorAll("[data-preset]").forEach(b => b.disabled = locked);
+}
+
+function newQuestion() {
+  current = null; pollGen++; events = []; lastJob = null;
+  history.replaceState(null, "", location.pathname);
+  $("query").value = ""; setFormLocked(false);
+  $("statusCard").hidden = true; $("rateCard").hidden = true;
+  $("final").innerHTML = '<p class="empty">Ask a question to see the agents\' hypothesis.</p>';
+  $("papers").innerHTML = '<p class="empty">No papers yet.</p>'; $("retrieval").innerHTML = "";
+  $("events").innerHTML = '<p class="empty">No interactions yet.</p>'; $("convSummary").textContent = "";
+  estimate();
+}
+
+function openRun(id) {
+  showTab("ask");
+  current = id; events = []; lastJob = null; papersById = {};
+  const gen = ++pollGen;
+  history.replaceState(null, "", "#" + id);
+  setFormLocked(true);
+  $("final").innerHTML = '<p class="empty">Loading…</p>';
+  $("papers").innerHTML = '<p class="empty">Searching…</p>'; $("events").innerHTML = ""; $("retrieval").innerHTML = "";
+  $("statusCard").hidden = false; $("rateCard").hidden = true; $("rateMsg").textContent = "";
+  delete $("rateCard").dataset.filled;
+  poll(gen, true);
+}
+
+async function poll(gen, first) {
+  let job;
+  try { job = await api(`/api/runs/${current}?since=${events.length}&wait=${first ? 0 : 1}`); }
+  catch (e) {
+    if (gen !== pollGen) return;
+    if (/unknown run/.test(e.message)) { newQuestion(); return; }
+    setTimeout(() => gen === pollGen && poll(gen, false), 5000); return;
+  }
+  if (gen !== pollGen) return;
+  events.push(...job.events); lastJob = job;
+  $("query").value = job.query; $("n").value = job.n_papers; $("r").value = job.max_rounds; estimate();
+  renderStatus(job); renderPapers(job); renderEvents(); renderFinal(job);
+  if (job.status === "done") showRating(job);
+  if (["queued", "running"].includes(job.status)) poll(gen, false);
+}
+
+function renderStatus(job) {
+  const labels = {queued: job.position ? `queued (${job.position} run${job.position > 1 ? "s" : ""} ahead)` : "starting",
+                  running: "running", done: "done", failed: "failed"};
+  $("st").textContent = labels[job.status] || job.status;
+  $("stage").textContent = job.status === "queued" ? "waiting for a free slot" : (job.stage || "–");
+  $("elapsed").textContent = fmt(job.elapsed);
+  $("calls").textContent = events.filter(e => e.type === "call").length;
+  $("bar").hidden = !["queued", "running"].includes(job.status);
+  $("error").textContent = job.error || "";
+}
+
+function outcome(pmcid, job) {
+  const pp = job.result?.per_paper?.find(p => p.paper === pmcid);
+  if (pp) return pp.n_accepted ? `<span class="ok">${pp.n_accepted} accepted in round ${pp.n_rounds}</span>`
+                               : `<span class="bad">dropped after ${pp.n_rounds} rounds</span>`;
+  const crit = events.filter(e => e.type === "call" && e.role === "critic" && e.paper === pmcid);
+  if (!crit.length) return events.some(e => e.paper === pmcid) ? "generating…" : "waiting";
+  return crit.some(e => (e.summary || "").includes("✓✓✓")) ? `<span class="ok">accepted in round ${crit.length}</span>`
+                                                            : `critique round ${crit.length}…`;
+}
+
+function renderPapers(job) {
+  const papers = job.result?.papers || job.papers || [];
+  const r = job.result?.retrieval || job.retrieval;
+  if (r) {
+    const grades = Object.entries(r.screen_grades || {}).sort((a, b) => b[1].grade - a[1].grade);
+    $("retrieval").innerHTML = `<p>${r.found} papers found by ${r.searches.length} searches · ${r.admitted} open-access
+      research articles · ${r.screened} screened · ${r.relevant} relevant (grade ≥ 2) · ${papers.length} read in full</p>
+      <details><summary>Search plan and queries</summary><pre>${esc(JSON.stringify(r.plan.groups, null, 1))}</pre>
+      <pre>${esc(r.searches.map(s => `${s.hit_count} hits: ${s.query}`).join("\n\n"))}</pre></details>` +
+      (grades.length ? `<details><summary>All ${grades.length} screened candidates</summary><table>
+        <tr><th>Grade</th><th>Paper</th></tr>${grades.map(([pm, g]) => `<tr><td>${g.grade}/3</td><td>
+        <a href="https://europepmc.org/article/PMC/${esc(pm)}" target="_blank" rel="noopener">${esc(g.title)}</a><br>
+        <span class="muted">${esc(g.journal)} · ${esc(g.date)} · ${esc(g.why)}</span></td></tr>`).join("")}</table></details>` : "");
+  }
+  if (!papers.length) {
+    $("papers").innerHTML = `<p class="empty">${["queued", "running"].includes(job.status) ? "Searching…" : "No papers."}</p>`;
+    return;
+  }
+  papersById = Object.fromEntries(papers.map((p, i) => [p.pmcid, i + 1]));
+  const sel = $("fPaper").value;
+  $("fPaper").innerHTML = '<option value="">all</option>' + papers.map((p, i) =>
+    `<option value="${esc(p.pmcid)}">P${i + 1} · ${esc(p.title.slice(0, 50))}</option>`).join("");
+  $("fPaper").value = sel;
+  $("papers").innerHTML = `<table><tr><th>#</th><th>Paper</th><th>Relevance</th><th>Outcome</th></tr>` +
+    papers.map((p, i) => `<tr><td>P${i + 1}</td><td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a><br>
+      <span class="muted">${esc(p.first_author)} · ${esc(p.journal)} · ${esc(p.date)}</span></td>
+      <td>${esc(p.grade)}/3<br><span class="muted">${esc(p.why)}</span></td><td>${outcome(p.pmcid, job)}</td></tr>`).join("") +
+    `</table>`;
+}
+
+// ------------------------------------------------------------------ conversation
+$("showConv").onchange = () => { $("convBox").hidden = !$("showConv").checked; renderEvents(); };
+$("fRole").onchange = $("fPaper").onchange = () => renderEvents();
+
+function renderEvents() {
+  const calls = events.filter(e => e.type === "call");
+  const byRole = {};
+  calls.forEach(e => { const k = e.role.replace(/_retry$/, ""); byRole[k] = (byRole[k] || 0) + 1; });
+  $("convSummary").textContent = calls.length ? `${calls.length} model calls: ` +
+    Object.entries(byRole).map(([k, v]) => `${v} ${k}`).join(", ") : "";
+  if (!$("showConv").checked) return;
+  const role = $("fRole").value, paper = $("fPaper").value;
+  const shown = events.filter(e => e.type === "stage" ? (!role && !paper)
+    : e.type === "call" && (!role || e.role.startsWith(role)) && (!paper || e.paper === paper));
+  const box = $("events");
+  if (!shown.length) { box.innerHTML = '<p class="empty">No interactions yet.</p>'; return; }
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  const open = new Set([...box.querySelectorAll("details[open][data-seq]")].map(d => d.dataset.seq));
+  box.innerHTML = shown.map(e => e.type === "stage"
+    ? `<div class="ev stage">▸ ${esc(e.text)} <span class="muted">(${fmt(e.t)})</span></div>`
+    : `<div class="ev"><details data-seq="${e.seq}" ${open.has(String(e.seq)) ? "open" : ""}><summary>
+      <span class="role">${esc(e.role)}</span>${e.paper ? `<span class="tag">P${papersById[e.paper] ?? "?"}</span>` : ""}
+      <span class="tag">${esc(e.model)}</span><span class="muted">${esc(e.seconds)}s</span> ${esc(e.summary)}</summary>
+      <div class="detail" data-seq="${e.seq}"><p class="muted">Loading…</p></div></details></div>`).join("");
+  box.querySelectorAll("details[data-seq]").forEach(d => {
+    d.addEventListener("toggle", () => d.open && loadDetail(d.dataset.seq));
+    if (d.open) loadDetail(d.dataset.seq);
+  });
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function loadDetail(seq) {
+  const key = `${current}/${seq}`;
+  if (!detailCache[key]) {
+    try { detailCache[key] = await api(`/api/runs/${current}/events/${seq}`); }
+    catch (e) { return; }
+  }
+  const e = detailCache[key], el = document.querySelector(`.detail[data-seq="${seq}"]`);
+  if (!el) return;
+  el.innerHTML = `<div class="muted">Input</div><pre>${esc(JSON.stringify(e.input, null, 1))}</pre>
+    <div class="muted">Output</div><pre>${esc(JSON.stringify(e.output, null, 1))}</pre>
+    <details><summary class="muted">System prompt</summary><pre>${esc(e.system)}</pre></details>`;
+}
+
+// ------------------------------------------------------------------ result and rating
+function hypBlock(h) {
+  const f = h.fields || h, fe = f.falsification_experiment || {};
+  return `<dl class="hyp">${FIELDS.filter(([k]) => f[k]).map(([k, l]) => `<dt>${l}</dt><dd>${esc(f[k])}</dd>`).join("")}
+    ${fe.design ? `<dt>Falsification test</dt><dd>${esc(fe.design)}<br><b>Measurements:</b> ${esc((fe.measurements || []).join("; "))}
+      <br><b>Falsified if:</b> ${esc(fe.falsification_rule)}</dd>` : ""}
+    ${h.builds_on ? `<dt>Builds on</dt><dd>${esc(h.builds_on)}</dd>` : ""}
+    ${h.what_is_new ? `<dt>What is new</dt><dd>${esc(h.what_is_new)}</dd>` : ""}</dl>`;
+}
+
+function renderFinal(job) {
+  if (job.status === "failed") { $("final").innerHTML = `<p class="bad">${esc(job.error)}</p>`; return; }
+  if (job.status !== "done") {
+    $("final").innerHTML = `<p class="empty">${job.status === "queued" ? "Your run is waiting for a free slot." :
+      "The agents are working. The retrieved papers and the agent conversation update live; you can leave and come back via My sessions."}</p>`;
+    return;
+  }
+  const r = job.result, s = r.summary || {};
+  const src = pm => `P${papersById[pm] ?? "?"}: ${esc((r.papers.find(p => p.pmcid === pm) || {}).title || pm)}`;
+  const tokens = r.tokens ? ` · ${Math.round((r.tokens.prompt + r.tokens.completion) / 1000)}k tokens` : "";
+  $("final").innerHTML = `<p class="muted">${esc(r.models?.agents || r.agent_model || "")} · ${r.calls} model calls${tokens} ·
+      ${r.minutes} min · ${s.accepted} accepted hypotheses from ${s.papers_with_accepted} of ${s.papers} papers → tournament
+      (${(r.matches || []).length} matches)${r.tournament?.rank1_tied ? " · rank 1 tied with rank 2" : ""}</p>` +
+    r.ranked.slice(0, 3).map((h, i) => `<div class="rank"><h3>${i === 0 ? "Final hypothesis (rank 1)" : `Rank ${i + 1}`}
+        <span class="muted" style="font-weight:normal">· from ${src(h.paper)} · accepted in round ${esc(h.round)}</span></h3>
+        ${i === 0 ? hypBlock(h) : `<details><summary>${esc(h.fields.hypothesis)}</summary>${hypBlock(h)}</details>`}</div>`).join("") +
+    ((r.cited_evidence || []).length ? `<details><summary>Evidence cited by the final hypothesis (${r.cited_evidence.length})</summary>
+      ${r.cited_evidence.map(c => `<p><b>${esc(c.source || c.record_id)}</b> <span class="muted">${esc(c.record_id)}</span><br>
+      ${esc(c.text)}</p>`).join("")}</details>` : "") +
+    (r.ranked.length > 3 ? `<details><summary>All ${r.ranked.length} accepted hypotheses, in tournament order</summary>
+      <ol>${r.ranked.map(h => `<li>${esc(h.fields.hypothesis)} <span class="muted">(${src(h.paper)})</span></li>`).join("")}</ol></details>` : "");
+}
+
+function buildRatingForm() {
+  $("rateForm").innerHTML = Object.entries(ME.rating).map(([key, [question, anchors]]) =>
+    `<div class="crit"><b>${key[0].toUpperCase() + key.slice(1)}</b><span class="muted small">${esc(question)}</span></div>
+     <div class="scale">${anchors.map((a, i) => `<label><input type="radio" name="${key}" value="${i + 1}">
+       <span><b>${i + 1}</b> ${esc(a)}</span></label>`).join("")}</div>`).join("");
+}
+
+function showRating(job) {
+  $("rateCard").hidden = false;
+  if ($("rateCard").dataset.filled === current) return;
+  $("rateCard").dataset.filled = current;
+  document.querySelectorAll("#rateForm input").forEach(i => i.checked = false);
+  $("comment").value = "";
+  $("rateMsg").textContent = "";
+  if (job.rating) {
+    Object.keys(ME.rating).forEach(k => {
+      const input = document.querySelector(`input[name="${k}"][value="${job.rating[k]}"]`);
+      if (input) input.checked = true;
+    });
+    $("comment").value = job.rating.comment || "";
+    $("rateMsg").textContent = `Your rating was saved on ${when(job.rating.ts)}; you can change it.`;
+  }
+}
+
+$("saveRating").onclick = async () => {
+  const body = {comment: $("comment").value};
+  for (const k of Object.keys(ME.rating)) {
+    const v = document.querySelector(`input[name="${k}"]:checked`);
+    if (!v) { $("rateMsg").textContent = `Please choose a score for ${k}.`; return; }
+    body[k] = +v.value;
+  }
+  try { await post(`/api/runs/${current}/rating`, body); $("rateMsg").textContent = "Thank you, your rating is saved."; }
+  catch (e) { $("rateMsg").textContent = "Could not save: " + e.message; }
+};
+
+// ------------------------------------------------------------------ sessions
+async function loadSessions() {
+  const runs = await api("/api/runs");
+  $("sessions").innerHTML = runs.length ? `<table><tr><th>Submitted</th><th>Question</th><th>Status</th>
+      <th>Final hypothesis</th><th>Rated</th><th></th></tr>` + runs.map(r => `<tr><td>${esc(when(r.submitted))}</td>
+      <td>${esc(r.query)}<br><span class="muted small">${r.n_papers} papers, ≤ ${r.max_rounds} rounds</span></td>
+      <td>${esc(r.status)}${r.minutes ? `<br><span class="muted small">${r.minutes} min</span>` : ""}</td>
+      <td>${esc(r.final)}</td><td>${r.rated ? "✓" : r.status === "done" ? '<span class="muted">not yet</span>' : ""}</td>
+      <td><button class="small" data-open="${esc(r.id)}">Open</button></td></tr>`).join("") + "</table>"
+    : '<p class="empty">No sessions yet. Ask a question to start.</p>';
+  document.querySelectorAll("[data-open]").forEach(b => b.onclick = () => openRun(b.dataset.open));
+}
+
+init().catch(e => console.error(e));

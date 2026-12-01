@@ -312,6 +312,30 @@ def _wait_gate(url: str) -> None:
         time.sleep(delay + random.uniform(0.0, min(2.0, 0.05 + 0.1 * delay)))
 
 
+_USAGE = threading.local()
+
+
+class usage_sink:
+    """Within this context, the calling thread's successful TRAPI chat calls report their token usage dict to fn
+    (the public interface counts tokens per run)."""
+
+    def __init__(self, fn: Any) -> None:
+        self.fn = fn
+
+    def __enter__(self) -> None:
+        self.previous = getattr(_USAGE, "fn", None)
+        _USAGE.fn = self.fn
+
+    def __exit__(self, *exc: Any) -> None:
+        _USAGE.fn = self.previous
+
+
+def _report_usage(data: dict[str, Any], deployment: str) -> None:
+    fn = getattr(_USAGE, "fn", None)
+    if fn is not None:
+        fn({**(data.get("usage") or {}), "deployment": deployment})
+
+
 def _trapi_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {_trapi_token()}", "Content-Type": "application/json",
             "X-TRAPI-Workload-ID": WORKLOAD_ID}
@@ -378,7 +402,9 @@ def trapi_chat_json(deployment: str, system: str, user: str, *, max_tokens: int,
                 last_err = LLMError(f"rate limited: {resp.text[:160]}")
                 continue
             resp.raise_for_status()
-            choice = resp.json()["choices"][0]
+            data = resp.json()
+            _report_usage(data, deployment)
+            choice = data["choices"][0]
             if choice.get("finish_reason") == "length":
                 raise TruncatedError(f"TRAPI response from {deployment} truncated at {token_field}={max_tokens}")
             return json.loads(choice["message"]["content"])

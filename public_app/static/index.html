@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HEA hypothesis agent</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>HEA hypothesis agent</h1>
+  <nav><button id="tabAsk" class="active">Ask</button><button id="tabSessions">My sessions</button></nav>
+  <span class="spacer"></span>
+  <span class="muted small" id="until"></span>
+  <span id="who" class="small"></span>
+  <a href="#" id="helpLink" class="small">How it works</a>
+  <a href="/logout" class="small">Sign out</a>
+</header>
+<main>
+<div id="askView">
+  <section class="card">
+    <h2>Research question</h2>
+    <textarea id="query" maxlength="4000" placeholder="Describe the material, the property or limitation and any constraints, e.g. For a refractory high-entropy alloy intended for turbine applications, what single intervention could improve oxidation resistance at 1000 °C without losing room-temperature ductility?"></textarea>
+    <div class="chips" id="samples"></div>
+    <div class="row">
+      <label>Papers read in full<input id="n" type="number" min="1" max="10" value="6" style="width:70px"></label>
+      <label>Max critique rounds per paper<input id="r" type="number" min="1" max="20" value="5" style="width:70px"></label>
+      <span class="chips"><button class="ghost" data-preset="6,5">Fast (6 papers, 5 rounds)</button>
+        <button class="ghost" data-preset="10,20">Thorough (10 papers, 20 rounds)</button></span>
+      <button id="go">Generate hypothesis</button>
+      <button id="new" class="ghost" hidden>New question</button>
+      <span class="muted" id="estimate"></span>
+    </div>
+  </section>
+
+  <section class="card" id="statusCard" hidden>
+    <div id="status"><span>Status: <b id="st">–</b></span><span>Stage: <b id="stage">–</b></span>
+      <span>Elapsed: <b id="elapsed">–</b></span><span>Model calls: <b id="calls">0</b></span></div>
+    <div class="bar" id="bar"><div></div></div>
+    <div id="error" class="bad"></div>
+  </section>
+
+  <section class="card">
+    <h2>Hypothesis</h2>
+    <div id="final"><p class="empty">Ask a question to see the agents' hypothesis.</p></div>
+  </section>
+
+  <section class="card" id="rateCard" hidden>
+    <h2>Rate this hypothesis</h2>
+    <p class="muted small">Please rate the final (rank-1) hypothesis on each aspect; they are independent. Ratings are
+      optional, and you can change them later.</p>
+    <div class="rate" id="rateForm"></div>
+    <label style="margin-top:10px">Comment (optional)<textarea id="comment" maxlength="4000" style="min-height:60px"></textarea></label>
+    <div class="row"><button id="saveRating">Save rating</button><span id="rateMsg" class="muted"></span></div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Retrieved papers</h2>
+      <div id="retrieval" class="muted"></div>
+      <div id="papers"><p class="empty">No papers yet.</p></div>
+    </section>
+    <section class="card">
+      <h2>Agent conversation</h2>
+      <label class="toggle"><input type="checkbox" id="showConv"> Show the agents' conversation (every model call, with its
+        input and output)</label>
+      <div id="convBox" hidden>
+        <div class="filters" style="margin-top:8px">
+          <label>Agent<select id="fRole"><option value="">all</option><option>search_planner</option>
+            <option>screener</option><option>generator</option><option>generator_revise</option><option>critic</option>
+            <option>narrow</option></select></label>
+          <label>Paper<select id="fPaper"><option value="">all</option></select></label>
+        </div>
+        <div id="events"><p class="empty">No interactions yet.</p></div>
+      </div>
+      <div id="convSummary" class="muted small" style="margin-top:8px"></div>
+    </section>
+  </div>
+</div>
+
+<div id="sessionsView" hidden>
+  <section class="card">
+    <h2>My sessions</h2>
+    <div id="sessions"><p class="empty">Loading…</p></div>
+  </section>
+</div>
+</main>
+
+<div class="modal" id="help" hidden>
+  <div class="card">
+    <h2>How it works</h2>
+    <p>You ask a research question about high-temperature high-entropy alloys. AI agents then:</p>
+    <ol>
+      <li><b>Search the literature.</b> <span class="m-agents"></span> plans a search; Europe PMC finds open-access
+        research articles with full text (no reviews or preprints); <span class="m-screen"></span> grades their titles
+        and abstracts for relevance; the most relevant papers (at most one per first author) are read in full.</li>
+      <li><b>Generate and critique, per paper (in parallel).</b> For each paper, a generator writes 3 hypotheses that
+        build on that paper, with background from materials-science teaching texts (DoITPoMS, MIT OCW, LibreTexts,
+        Wikipedia) and knowledge-graph statistics (MatKG). A critic, who never sees your question, checks each for
+        being sound, testable and going beyond the paper. The generator revises until a hypothesis passes all three
+        checks, or the round limit is reached (the paper is then dropped).</li>
+      <li><b>Tournament.</b> The accepted hypotheses compete in pairs on your question, judged in both orders. The
+        winner is the final hypothesis; ranks 2 and 3 are also shown.</li>
+    </ol>
+    <p>All agents run on <span class="m-agents"></span> (the critic and the tournament judge with high reasoning
+      effort). A fast run (6 papers, 5 rounds) takes about 10–20 minutes; you can follow the agents live, and leave and
+      come back: your runs are kept under <i>My sessions</i>. One run per person at a time; when many people use the
+      site, runs wait in a queue.</p>
+    <p><b>Please rate each hypothesis</b> on plausibility, testability, usefulness and novelty. The ratings help us
+      evaluate the method.</p>
+    <p class="muted small">Research prototype: hypotheses can be wrong. Your questions, results and ratings are
+      recorded for research.</p>
+    <h3 style="font-size:14px">Example questions</h3>
+    <div class="chips" id="helpSamples"></div>
+    <div class="row"><button id="closeHelp">Got it</button></div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
