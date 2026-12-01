@@ -467,14 +467,14 @@ def results_slides(prs) -> None:
         "Top: all 45 papers, sample 1 (135 questions), exploratory; baselines judged in earlier sessions (the "
         "writer's RQ drifted by up to +0.05 between sessions). Bottom: paired over papers, net preference with "
         "(papers for vs against). Pilot = the pre-registered 8 dev papers x 2 samples (loop.md 28.5)."))
-    rows = [["Method (45 papers, 135 questions)", "RQ", "Plausibility", "Testability", "Usefulness", "Calls"]]
-    labels = [(OURS, "**Ours: paper by paper**", f"{PROC['calls']:.0f}"),
-              (DRAFT, "Draft-then-read agent", "3"), ("rx_r", "Read on demand, then write", "3")]
-    for key, label, calls in labels:
+    rows = [["Method (45 papers, 135 questions)", "RQ", "Plausibility", "Testability", "Usefulness"]]
+    labels = [(OURS, "**Ours: paper by paper**"), (DRAFT, "Draft-then-read agent"),
+              ("rx_r", "Read on demand, then write")]
+    for key, label in labels:
         x = m[key]
         rows.append([label, f"{x['rq'] + 1:.2f}", f"{x['plausibility']:.2f}", f"{x['testability']:.2f}",
-                     f"{x['usefulness']:.2f}", calls])
-    table(slide, Inches(0.55), Inches(1.35), Inches(12.25), rows, [4.6, 1.4, 1.6, 1.6, 1.6, 1.45], size=11.5,
+                     f"{x['usefulness']:.2f}"])
+    table(slide, Inches(0.55), Inches(1.35), Inches(12.25), rows, [4.65, 1.9, 1.9, 1.9, 1.9], size=11.5,
           row_height=0.42, fills=[None, PALE, None, None])
     pc, ac = PILOT["contrasts"], ALL45["vs"]
     rows = [["Ours vs", "Set", "RQ difference", "o1 prefers"],
