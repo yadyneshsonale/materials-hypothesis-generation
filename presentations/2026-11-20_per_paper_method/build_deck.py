@@ -82,9 +82,9 @@ def title_slide(prs) -> None:
              "results", "20 November 2026 · repository materials-hypothesis-generation (loop.md section 28)"],
             size=14, color=GRAY, space=4)
     slide.notes_slide.notes_text_frame.text = (
-        "Part 1 (slides 2-3): extract-first pipelines. Part 2 (slides 4-12): the per-paper method (perpaper_dated, "
+        "Part 1 (slides 2-3): extract-first pipelines. Part 2 (slides 4-13): the per-paper method (perpaper_dated, "
         "loop.md 28.1-28.5), one slide per step with its prompt, on a real stored run (PMC11643467, "
-        "problem-constrained, sample 1; hypotheses/37 on GitHub). Part 3 (slides 13-18): evaluation and results.")
+        "problem-constrained, sample 1; hypotheses/37 on GitHub). Part 3 (slides 14-19): evaluation and results.")
 
 
 def methods_slide(prs) -> None:
@@ -117,7 +117,7 @@ def overview_slide(prs) -> None:
         f"{PROC['calls_by_role']['generator_revise']:.1f}, critic {PROC['calls_by_role']['critic']:.1f}, tournament "
         f"{PROC['calls_by_role']['narrow']:.1f}), plus the retrieval's plan and screening calls (cached per "
         f"question); {PROC['minutes']:.0f} minutes per question."))
-    boxes = [("1 · Question", "+ knowledge cutoff"), ("2 · Retrieve papers", "search + relevance\nscreen"),
+    boxes = [("1 · Question", "+ knowledge cutoff"), ("2 · Retrieve papers", "o3-mini plan ·\nGPT-4o screen"),
              ("3 · Background", "dated textbooks +\nMatKG · no model")]
     x0, y0, bw, bh, gap = Inches(0.55), Inches(1.4), Inches(2.0), Inches(1.15), Inches(0.28)
     for n, (head, sub) in enumerate(boxes):
@@ -134,23 +134,23 @@ def overview_slide(prs) -> None:
     textbox(slide, lx + Inches(0.05), y0 - Inches(0.1), lw - Inches(0.1), Inches(0.3),
             f"**for each of the {PROC['papers']:.0f} papers, in parallel**", size=10, color=ACCENT,
             align=PP_ALIGN.CENTER, space=0)
-    for k, (head, sub) in enumerate((("4 · Generate", "3 hypotheses\nfrom the paper"),
-                                     ("5 · Critique", "never sees the\nquestion"))):
+    for k, (head, sub) in enumerate((("4 · Generate", "o3-mini · 3 per\npaper"),
+                                     ("5 · Critique", "o3-mini (high) ·\nno question"))):
         bx = lx + Inches(0.12) + k * Inches(1.72)
         rect(slide, bx, y0 + Inches(0.22), Inches(1.5), Inches(0.82), PALE, line=BORDER)
         textbox(slide, bx, y0 + Inches(0.26), Inches(1.5), Inches(0.8),
                 [{"text": f"**{head}**", "size": 11.5, "color": NAVY, "space": 1}] +
                 [{"text": s, "size": 9.5, "color": GRAY, "space": 0} for s in sub.split("\n")],
                 align=PP_ALIGN.CENTER)
-    textbox(slide, lx, y0 + Inches(1.05), lw, Inches(0.28), "6 · revise until one is accepted (≤ 20 rounds)",
+    textbox(slide, lx, y0 + Inches(1.05), lw, Inches(0.28), "6 · o3-mini revises until one is accepted (≤ 20)",
             size=10, color=ACCENT, align=PP_ALIGN.CENTER, space=0)
     arrow(slide, lx + lw + Inches(0.04), y0 + bh / 2 - Inches(0.09), Inches(0.2), Inches(0.18))
     fx = lx + lw + Inches(0.28)
     rect(slide, fx, y0, Inches(12.8) - fx, bh, PALE, line=BORDER)
     textbox(slide, fx + Inches(0.05), y0 + Inches(0.08), Inches(12.8) - fx - Inches(0.1), bh - Inches(0.1),
             [{"text": "**7 · Narrow**", "size": 12.5, "color": NAVY, "space": 2},
-             {"text": "tournament on", "size": 10.5, "color": GRAY, "space": 0},
-             {"text": "the question → top 3", "size": 10.5, "color": GRAY, "space": 0}], align=PP_ALIGN.CENTER)
+             {"text": "o3-mini (high) ·", "size": 10.5, "color": GRAY, "space": 0},
+             {"text": "tournament → top 3", "size": 10.5, "color": GRAY, "space": 0}], align=PP_ALIGN.CENTER)
     textbox(slide, Inches(0.55), Inches(2.85), Inches(6.7), Inches(0.35),
             "**What happens to one question** (average over the 135 questions of all 45 papers)", size=13,
             color=NAVY, space=0)
@@ -184,6 +184,37 @@ def overview_slide(prs) -> None:
                    "knowledge, not relevance. Relevance is judged last, by the tournament.", "bullet": True},
           {"text": "**Leakage-safe**: papers, textbooks and graph facts are all dated before the cutoff.",
            "bullet": True}], body_size=12.5, space=7)
+
+
+def models_slide(prs) -> None:
+    slide = new_slide(prs, "Our approach", "Which model runs each stage", notes=(
+        "Deployments: o3-mini_2025-01-31 (default and high reasoning effort), gpt-4o_2024-11-20, "
+        "DeepSeek-V4-Pro_2026-04-23, o1_2024-12-17. The method's models have training cutoffs in 2023, before every "
+        "test paper (earliest 2024-01-01). The judges only score finished hypotheses and never feed the method."))
+    rows = [["Stage", "Model", "Calls per question", "What the model does"],
+            ["1 · Question + cutoff", "none", "–", "input only"],
+            ["2 · Retrieve: search plan", "o3-mini", "1 (cached)", "writes concept groups for the literature search"],
+            ["2 · Retrieve: relevance screen", "GPT-4o", "a few (cached)", "grades titles and abstracts 0–3 for "
+             "relevance"],
+            ["3 · Background", "none (rules)", "–", "word-overlap search of the dated textbooks; MatKG lookup"],
+            ["4 · Generate", "o3-mini", f"{PROC['calls_by_role']['generator']:.0f}", "3 hypotheses per paper"],
+            ["5 · Critique", "o3-mini, high reasoning effort", f"{PROC['calls_by_role']['critic']:.0f}",
+             "checks sound / testable / beyond the paper"],
+            ["6 · Revise", "o3-mini", f"{PROC['calls_by_role']['generator_revise']:.0f}",
+             "rewrites the hypotheses from the critique"],
+            ["7 · Narrow (tournament)", "o3-mini, high reasoning effort", f"{PROC['calls_by_role']['narrow']:.0f}",
+             "picks the better of two hypotheses for the question"],
+            ["Evaluation: research quality", "DeepSeek-V4-Pro", "3 per hypothesis",
+             "scores plausibility, testability, usefulness (1–5)"],
+            ["Evaluation: head-to-head", "o1 and DeepSeek-V4-Pro", "2 per pair (both orders)",
+             "picks the better of two methods' hypotheses"]]
+    fills = [None, None, PALE, PALE, None, PALE, PALE, PALE, PALE, LIGHT, LIGHT]
+    table(slide, Inches(0.55), Inches(1.35), Inches(12.25), rows, [3.1, 2.9, 2.05, 4.2], size=11.5,
+          row_height=0.42, fills=fills)
+    textbox(slide, Inches(0.55), Inches(6.2), Inches(12.25), Inches(0.7),
+            f"Every model in the method (o3-mini, GPT-4o) was trained before 2024, so before every test paper. "
+            f"About {PROC['calls']:.0f} o3-mini calls per question in total. The evaluation judges only score "
+            "finished hypotheses.", size=11, color=GRAY)
 
 
 def step_slide(prs, number: int, title: str, what: list, prompt_title: str, prompt: str, example: list, notes: str,
@@ -380,8 +411,8 @@ def metrics_slide(prs) -> None:
     slide = new_slide(prs, "Evaluation", "Metrics: how strong is the research proposal?", notes=(
         "RQ: rq_judge.py (loop.md 24.1). Pairwise: noncopy_eval.PAIR_SYSTEM_V2 (loop.md 27.5), the experiment-46 "
         "prompt with criterion 4 replaced by 'goes beyond the earlier work'. Go / no-go rule: loop.md 28.1."))
-    card(slide, Inches(0.55), Inches(1.4), Inches(6.1), Inches(2.6), "Research quality, RQ (0–4)", [
-        {"text": "RQ = mean(plausibility, testability, usefulness) − 1", "size": 14, "font": MONO, "space": 8},
+    card(slide, Inches(0.55), Inches(1.4), Inches(6.1), Inches(2.6), "Research quality, RQ (1–5)", [
+        {"text": "RQ = mean(plausibility, testability, usefulness)", "size": 14, "font": MONO, "space": 8},
         {"text": "**Plausibility, testability, usefulness** (1–5): the materials expert's own blind scales, with "
                  "their anchors verbatim.", "bullet": True},
         {"text": "Judged by DeepSeek-V4-Pro from the question and the hypothesis only; mean of 3 calls.",
@@ -441,27 +472,23 @@ def results_slides(prs) -> None:
               (DRAFT, "Draft-then-read agent", "3"), ("rx_r", "Read on demand, then write", "3")]
     for key, label, calls in labels:
         x = m[key]
-        rows.append([label, f"{x['rq']:.2f}", f"{x['plausibility']:.2f}", f"{x['testability']:.2f}",
+        rows.append([label, f"{x['rq'] + 1:.2f}", f"{x['plausibility']:.2f}", f"{x['testability']:.2f}",
                      f"{x['usefulness']:.2f}", calls])
     table(slide, Inches(0.55), Inches(1.35), Inches(12.25), rows, [4.6, 1.4, 1.6, 1.6, 1.6, 1.45], size=11.5,
           row_height=0.42, fills=[None, PALE, None, None])
     pc, ac = PILOT["contrasts"], ALL45["vs"]
-    rows = [["Ours vs", "Set", "RQ difference", "DeepSeek prefers", "o1 prefers"],
-            ["Draft-then-read agent", "pilot (8 papers)", ci(pc["draft"]["rq"]), pw(pc["draft"]["pairwise_v2_deepseek"]),
-             pw(pc["draft"]["pairwise_v2_o1"])],
-            ["Draft-then-read agent", "all 45 papers", ci(ac["draft"]["rq"]), pw(ac["draft"]["deepseek"]),
-             pw(ac["draft"]["o1"])],
-            ["Closed-book writer", "pilot (8 papers)", ci(pc["writer"]["rq"]), pw(pc["writer"]["pairwise_v2_deepseek"]),
-             pw(pc["writer"]["pairwise_v2_o1"])],
-            ["Closed-book writer", "all 45 papers", ci(ac["writer"]["rq"]), pw(ac["writer"]["deepseek"]),
-             pw(ac["writer"]["o1"])]]
-    table(slide, Inches(0.55), Inches(3.35), Inches(12.25), rows, [3.0, 2.0, 2.45, 2.4, 2.4], size=11.5,
+    rows = [["Ours vs", "Set", "RQ difference", "o1 prefers"],
+            ["Draft-then-read agent", "pilot (8 papers)", ci(pc["draft"]["rq"]), pw(pc["draft"]["pairwise_v2_o1"])],
+            ["Draft-then-read agent", "all 45 papers", ci(ac["draft"]["rq"]), pw(ac["draft"]["o1"])],
+            ["Closed-book writer", "pilot (8 papers)", ci(pc["writer"]["rq"]), pw(pc["writer"]["pairwise_v2_o1"])],
+            ["Closed-book writer", "all 45 papers", ci(ac["writer"]["rq"]), pw(ac["writer"]["o1"])]]
+    table(slide, Inches(0.55), Inches(3.35), Inches(12.25), rows, [3.4, 2.6, 3.25, 3.0], size=11.5,
           row_height=0.42)
     textbox(slide, Inches(0.55), Inches(5.65), Inches(12.25), Inches(1.2),
-            "RQ on 0–4; the three scales on 1–5. Differences paired by paper with 95% intervals; head-to-head: net "
+            "RQ and the three scales on 1–5. Differences paired by paper with 95% intervals; head-to-head: net "
             "preference, in brackets the papers in which each side is preferred. Pilot = the pre-registered 8 dev "
-            "papers × 2 samples; all 45 papers = exploratory (sample 1 for every method, so the agent's RQ is 3.12 here "
-            "against 3.16 over both samples).", size=11, color=GRAY)
+            "papers × 2 samples; all 45 papers = exploratory (sample 1 for every method, so the agent's RQ is 4.12 here "
+            "against 4.16 over both samples).", size=11, color=GRAY)
     x = m[OURS]
     slide = new_slide(prs, "Results", "What the results say", notes=(
         "Pilot decision (loop.md 28.5): go, narrowly (DeepSeek +0.02 over the draft-then-read agent is a tie). Cost: "
@@ -481,7 +508,7 @@ def results_slides(prs) -> None:
         space=3)
     d = ac["draft"]
     card(slide, Inches(7.0), Inches(1.4), Inches(5.8), Inches(5.5), "Findings", [
-        {"text": f"**Highest research quality of the methods compared** (RQ {x['rq']:.2f} on all 45 papers), mainly from "
+        {"text": f"**Highest research quality of the methods compared** (RQ {x['rq'] + 1:.2f} of 5 on all 45 papers), mainly from "
                  f"usefulness ({x['usefulness']:.2f} of 5).", "bullet": True},
         {"text": "**Both judges prefer it to the closed-book writer**, on the pilot and on all 45 papers.",
          "bullet": True},
@@ -506,6 +533,7 @@ def main() -> None:
     D10.problem_slide(prs)
     methods_slide(prs)
     overview_slide(prs)
+    models_slide(prs)
     method_steps(prs)
     output_slide(prs)
     eval_set_slide(prs)
