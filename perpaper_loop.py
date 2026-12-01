@@ -323,7 +323,8 @@ def kg_records(h: Harness, paper: dict[str, Any], n: int = KG_FACTS) -> list[Ret
     with _KG_LOCK:
         if key in _KG_CACHE:
             return _KG_CACHE[key]
-    facts = kg_facts(title, h.cutoff, kg_excluded_dois(h.case["paper_id"], rx.metadata()), n)
+    excluded = h.kg_excluded if hasattr(h, "kg_excluded") else kg_excluded_dois(h.case["paper_id"], rx.metadata())
+    facts = kg_facts(title, h.cutoff, excluded, n)
     out = [RetrievalRecord(
         fact_record_id([f["anchor"]], f["neighbor"]), "KG", f"{f['latest_year']}-12-31", "kg:cooccurrence",
         f"Materials knowledge graph (MatKG, alloy abstracts before {h.cutoff[:4]}): of the {f['of']} most recent "
@@ -546,9 +547,11 @@ def narrow(h: Harness, pool: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
 
 # ---------------------------------------------------------------- the method
 
-def m_perpaper(h: Harness, n_papers: int = N_PAPERS, max_rounds: int = MAX_ROUNDS) -> dict[str, Any]:
+def m_perpaper(h: Harness, n_papers: int = N_PAPERS, max_rounds: int = MAX_ROUNDS,
+               papers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """papers: already retrieved papers (the live interface, live_agent.py); else the benchmark's focused corpus."""
     h.source = "web"
-    papers = select_papers(h, n_papers)
+    papers = papers if papers is not None else select_papers(h, n_papers)
     if not papers:
         raise ValueError("no eligible papers")
     def safe(paper: dict[str, Any]) -> dict[str, Any]:

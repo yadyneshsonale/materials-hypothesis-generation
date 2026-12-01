@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Per-paper hypothesis agent</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --accent: #1f4e79; --border: #d4d4d4; --muted: #6b6b6b; --pale: #e8eff6; --ok: #1b7a3a; --bad: #b42318; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, "Segoe UI", Calibri, sans-serif; color: #262626; background: #fafafa; }
+  header { padding: 14px 24px; border-bottom: 1px solid var(--border); background: #fff; }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  main { padding: 16px 24px; max-width: 1500px; margin: auto; }
+  .card { background: #fff; border: 1px solid var(--border); padding: 14px 16px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 16px; color: var(--accent); }
+  textarea { width: 100%; min-height: 84px; font: inherit; padding: 8px; border: 1px solid var(--border); }
+  .row { display: flex; gap: 16px; align-items: end; flex-wrap: wrap; margin-top: 8px; }
+  label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+  input, select { font: inherit; padding: 5px 6px; border: 1px solid var(--border); }
+  button { font: inherit; padding: 7px 18px; background: var(--accent); color: #fff; border: 0; cursor: pointer; }
+  button.small { padding: 3px 10px; font-size: 12px; background: #fff; color: var(--accent); border: 1px solid var(--accent); }
+  #status { display: flex; gap: 22px; align-items: center; font-size: 13px; flex-wrap: wrap; }
+  #status b { color: var(--accent); }
+  .bar { height: 4px; background: var(--pale); margin-top: 8px; overflow: hidden; }
+  .bar div { height: 100%; width: 30%; background: var(--accent); animation: slide 1.6s infinite linear; }
+  @keyframes slide { from { margin-left: -30%; } to { margin-left: 100%; } }
+  .grid { display: grid; grid-template-columns: 1fr 1.15fr; gap: 14px; }
+  @media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; background: var(--accent); color: #fff; font-weight: 600; padding: 5px 7px; }
+  td { padding: 5px 7px; border-bottom: 1px solid #eee; vertical-align: top; }
+  a { color: var(--accent); }
+  .muted { color: var(--muted); }
+  .tag { display: inline-block; padding: 0 6px; font-size: 11px; border: 1px solid var(--border); margin-right: 4px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  dl.hyp { display: grid; grid-template-columns: 170px 1fr; gap: 4px 12px; margin: 6px 0 0; }
+  dl.hyp dt { font-weight: 600; color: var(--accent); } dl.hyp dd { margin: 0; }
+  .rank { border-left: 3px solid var(--accent); padding: 8px 12px; margin-bottom: 10px; }
+  .rank h3 { margin: 0 0 4px; font-size: 14px; }
+  #events { max-height: 820px; overflow: auto; }
+  .ev { border-bottom: 1px solid #eee; padding: 6px 2px; }
+  .ev.stage { color: var(--accent); font-weight: 600; }
+  .ev summary { cursor: pointer; display: list-item; }
+  .ev .role { font-weight: 600; margin-right: 6px; }
+  pre { white-space: pre-wrap; word-break: break-word; background: #f5f5f5; padding: 8px; font-size: 12px;
+        max-height: 360px; overflow: auto; margin: 6px 0; }
+  .filters { display: flex; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; align-items: end; }
+  details > summary { cursor: pointer; }
+  .empty { color: var(--muted); font-style: italic; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Per-paper hypothesis agent</h1>
+  <p>Retrieve papers published before the cutoff → for each paper, the agent model writes hypotheses and a critic
+     (which never sees your question) checks them against that paper → a tournament on your question picks the best.
+     o3-mini, the benchmark's agent model, has been retired by TRAPI, so live runs use a newer model (below); they are
+     not leakage-controlled: the model may know work published after an early cutoff.</p>
+</header>
+<main>
+  <section class="card">
+    <h2>Research question</h2>
+    <textarea id="query" placeholder="e.g. For a refractory high-entropy alloy intended for turbine applications, what single intervention could improve oxidation resistance at 1000 °C without losing room-temperature ductility? Propose one hypothesis with intervention, mechanism, predicted outcome and a falsifying experiment."></textarea>
+    <div class="row">
+      <label>Knowledge cutoff (only papers before it)<input id="cutoff" type="date"></label>
+      <label>Papers (N)<input id="n" type="number" min="1" max="15" value="10" style="width:70px"></label>
+      <label>Max critique rounds (R)<input id="r" type="number" min="1" max="20" value="20" style="width:70px"></label>
+      <label>Agent model<select id="model"><option value="gpt-5-mini">gpt-5-mini (default)</option>
+        <option value="gpt-5.4-mini">gpt-5.4-mini</option><option value="gpt-5">gpt-5 (slower)</option></select></label>
+      <button id="go">Run agents</button>
+      <span class="muted" id="estimate"></span>
+      <span style="flex:1"></span>
+      <label>Earlier runs<select id="history"><option value="">—</option></select></label>
+    </div>
+  </section>
+
+  <section class="card" id="statusCard" hidden>
+    <div id="status"><span>Status: <b id="st">–</b></span><span>Stage: <b id="stage">–</b></span>
+      <span>Elapsed: <b id="elapsed">–</b></span><span>Model calls: <b id="calls">0</b></span></div>
+    <div class="bar" id="bar"><div></div></div>
+    <div id="error" class="bad"></div>
+  </section>
+
+  <section class="card">
+    <h2>Final hypothesis</h2>
+    <div id="final"><p class="empty">Run the agents to see the hypothesis.</p></div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Retrieved papers</h2>
+      <div id="retrieval" class="muted"></div>
+      <div id="papers"><p class="empty">No papers yet.</p></div>
+    </section>
+    <section class="card">
+      <h2>Agent interactions</h2>
+      <div class="filters">
+        <label>Agent<select id="fRole"><option value="">all</option><option>search_planner</option>
+          <option>screener</option><option>generator</option><option>generator_revise</option><option>critic</option>
+          <option>narrow</option></select></label>
+        <label>Paper<select id="fPaper"><option value="">all</option></select></label>
+        <button class="small" id="expand">expand all</button>
+      </div>
+      <div id="events"><p class="empty">No interactions yet.</p></div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const FIELDS = [["hypothesis", "Hypothesis"], ["material_initial_state", "Starting material"], ["intervention", "Intervention"],
+  ["conditions", "Conditions"], ["structural_mediator", "Structural mediator"], ["mechanism", "Mechanism"],
+  ["predicted_outcome", "Predicted outcome"], ["baseline", "Baseline"], ["boundary", "Boundary"], ["uncertainty", "Uncertainty"]];
+let current = null, events = [], timer = null, expandAll = false, papersById = {}, lastJob = null;
+
+$("cutoff").value = new Date().toISOString().slice(0, 10);
+const estimate = () => { const n = +$("n").value || 10; $("estimate").textContent =
+  `≈ ${Math.round(n * 13 + 5)} model calls, about ${Math.max(4, Math.round(n * 2))}–${Math.round(n * 3 + 5)} min`; };
+$("n").oninput = estimate; estimate();
+
+async function loadHistory() {
+  const runs = await (await fetch("api/runs")).json();
+  const v = $("history").value;
+  $("history").innerHTML = '<option value="">—</option>' + runs.map(r =>
+    `<option value="${r.id}">${esc(r.id)} · ${esc(r.status)} · ${esc(r.query.slice(0, 60))}</option>`).join("");
+  $("history").value = v;
+}
+$("history").onchange = e => e.target.value && openRun(e.target.value);
+
+$("go").onclick = async () => {
+  const body = {query: $("query").value.trim(), cutoff: $("cutoff").value, n_papers: +$("n").value, max_rounds: +$("r").value,
+                agent_model: $("model").value};
+  if (body.query.length < 20) { alert("Please write a full research question (at least 20 characters)."); return; }
+  const res = await fetch("api/runs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  if (!res.ok) { alert("Could not start: " + await res.text()); return; }
+  const {id} = await res.json(); await loadHistory(); openRun(id);
+};
+$("expand").onclick = () => { expandAll = !expandAll; $("expand").textContent = expandAll ? "collapse all" : "expand all"; renderEvents(); };
+$("fRole").onchange = $("fPaper").onchange = () => renderEvents();
+
+function openRun(id) {
+  current = id; events = []; lastJob = null; clearTimeout(timer);
+  $("final").innerHTML = '<p class="empty">Waiting for the agents…</p>';
+  $("papers").innerHTML = '<p class="empty">Searching…</p>'; $("events").innerHTML = ""; $("retrieval").textContent = "";
+  $("statusCard").hidden = false; $("history").value = id; location.hash = id; poll();
+}
+
+async function poll() {
+  const id = current;
+  let job;
+  try { job = await (await fetch(`api/runs/${id}?since=${events.length}`)).json(); }
+  catch (e) { timer = setTimeout(poll, 5000); return; }
+  if (id !== current) return;
+  events.push(...job.events); lastJob = job;
+  $("query").value = job.query; $("cutoff").value = job.cutoff; $("n").value = job.n_papers; $("r").value = job.max_rounds;
+  if (job.agent_model) $("model").value = job.agent_model;
+  estimate();
+  $("st").textContent = job.status; $("stage").textContent = job.stage || "–";
+  $("elapsed").textContent = fmt(job.elapsed); $("calls").textContent = events.filter(e => e.type === "call").length;
+  $("bar").hidden = !["queued", "running"].includes(job.status);
+  $("error").textContent = job.error || "";
+  renderPapers(job); renderEvents();
+  if (job.status === "done") renderFinal(job.result);
+  else if (job.status === "failed") $("final").innerHTML = `<p class="bad">${esc(job.error)}</p>`;
+  else $("final").innerHTML = `<p class="empty">The agents are working (${esc(job.stage)}). The retrieved papers and
+     the agents' interactions below update live.</p>`;
+  if (["queued", "running"].includes(job.status)) timer = setTimeout(poll, 2500); else loadHistory();
+}
+const fmt = s => s ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : "–";
+
+function outcome(pmcid, job) {
+  const pp = job.result?.per_paper?.find(p => p.paper === pmcid);
+  if (pp) return pp.n_accepted ? `<span class="ok">${pp.n_accepted} accepted in round ${pp.n_rounds}</span>`
+                               : `<span class="bad">dropped after ${pp.n_rounds} rounds</span>`;
+  const crit = events.filter(e => e.type === "call" && e.role === "critic" && e.paper === pmcid);
+  if (!crit.length) return events.some(e => e.paper === pmcid) ? "generating…" : "waiting";
+  return crit.some(e => e.summary.includes("✓✓✓")) ? `<span class="ok">accepted in round ${crit.length}</span>`
+                                                    : `critique round ${crit.length}…`;
+}
+
+function renderPapers(job) {
+  const papers = job.result?.papers || job.papers || [];
+  const r = job.result?.retrieval || job.retrieval;
+  if (r) $("retrieval").innerHTML = `<p>${r.found} papers found by ${r.searches.length} searches · ${r.admitted} pass the
+     date and type rules · ${r.screened} screened by gpt-4o · ${r.relevant} relevant (grade ≥ 2) · ${papers.length} read in
+     full</p><details><summary>search plan and queries</summary><pre>${esc(JSON.stringify(r.plan.groups, null, 1))}</pre>
+     <pre>${esc(r.searches.map(s => `${s.hit_count} hits: ${s.query}`).join("\n\n"))}</pre></details>`;
+  if (!papers.length) return;
+  papersById = Object.fromEntries(papers.map((p, i) => [p.pmcid, i + 1]));
+  const sel = $("fPaper").value;
+  $("fPaper").innerHTML = '<option value="">all</option>' + papers.map((p, i) =>
+    `<option value="${p.pmcid}">P${i + 1} · ${esc(p.title.slice(0, 50))}</option>`).join("");
+  $("fPaper").value = sel;
+  $("papers").innerHTML = `<table><tr><th>#</th><th>Paper</th><th>Relevance</th><th>Outcome</th></tr>` +
+    papers.map((p, i) => `<tr><td>P${i + 1}</td><td><a href="${p.url}" target="_blank">${esc(p.title)}</a><br>
+      <span class="muted">${esc(p.first_author)} · ${esc(p.journal)} · ${esc(p.date)}</span></td>
+      <td>${p.grade}/3<br><span class="muted">${esc(p.why)}</span></td><td>${outcome(p.pmcid, job)}</td></tr>`).join("") +
+    `</table>`;
+}
+
+function renderEvents() {
+  const role = $("fRole").value, paper = $("fPaper").value;
+  const shown = events.filter(e => e.type === "stage" ? (!role && !paper)
+    : e.type === "call" && (!role || e.role.startsWith(role)) && (!paper || e.paper === paper));
+  if (!shown.length) { $("events").innerHTML = '<p class="empty">No interactions yet.</p>'; return; }
+  const box = $("events"), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  const open = new Set([...box.querySelectorAll("details[open][data-n]")].map(d => d.dataset.n));
+  box.innerHTML = shown.map(e => e.type === "stage"
+    ? `<div class="ev stage">▸ ${esc(e.text)} <span class="muted">(${fmt(e.t)})</span></div>`
+    : `<div class="ev"><details data-n="${e.n}" ${expandAll || open.has(String(e.n)) ? "open" : ""}><summary>
+      <span class="role">${esc(e.role)}</span>${e.paper ? `<span class="tag">P${papersById[e.paper] ?? "?"}</span>` : ""}
+      <span class="tag">${esc(e.model)}</span><span class="muted">${e.seconds}s</span> ${esc(e.summary)}</summary>
+      <div class="muted">Input</div><pre>${esc(JSON.stringify(e.input, null, 1))}</pre>
+      <div class="muted">Output</div><pre>${esc(JSON.stringify(e.output, null, 1))}</pre>
+      <details><summary class="muted">system prompt</summary><pre>${esc(e.system)}</pre></details></details></div>`).join("");
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function hypBlock(h) {
+  const f = h.fields || h, fe = f.falsification_experiment || {};
+  return `<dl class="hyp">${FIELDS.filter(([k]) => f[k]).map(([k, l]) => `<dt>${l}</dt><dd>${esc(f[k])}</dd>`).join("")}
+    ${fe.design ? `<dt>Falsification test</dt><dd>${esc(fe.design)}<br><b>Measurements:</b> ${esc((fe.measurements || []).join("; "))}
+      <br><b>Falsified if:</b> ${esc(fe.falsification_rule)}</dd>` : ""}
+    ${h.builds_on ? `<dt>Builds on</dt><dd>${esc(h.builds_on)}</dd>` : ""}
+    ${h.what_is_new ? `<dt>What is new</dt><dd>${esc(h.what_is_new)}</dd>` : ""}</dl>`;
+}
+
+function renderFinal(r) {
+  const src = pm => `P${papersById[pm] ?? "?"}: ${esc((r.papers.find(p => p.pmcid === pm) || {}).title || pm)}`;
+  $("final").innerHTML = `<p class="muted">${esc(r.agent_model || "")} · ${r.calls} model calls, ${r.minutes} min · ${r.summary.accepted} accepted
+      hypotheses from ${r.summary.papers_with_accepted} of ${r.summary.papers} papers → tournament
+      (${r.matches.length} matches)${r.tournament.rank1_tied ? " · rank 1 tied with rank 2" : ""}</p>` +
+    r.ranked.slice(0, 3).map((h, i) => `<div class="rank"><h3>${i === 0 ? "Final hypothesis (rank 1)" : `Rank ${i + 1}`}
+        <span class="muted" style="font-weight:normal">· from ${src(h.paper)} · accepted in round ${h.round}</span></h3>
+        ${i === 0 ? hypBlock(h) : `<details><summary>${esc(h.fields.hypothesis)}</summary>${hypBlock(h)}</details>`}</div>`).join("") +
+    (r.cited_evidence.length ? `<details><summary>Evidence cited by the final hypothesis (${r.cited_evidence.length})</summary>
+      ${r.cited_evidence.map(c => `<p><b>${esc(c.source || c.record_id)}</b> <span class="muted">${esc(c.record_id)}</span><br>
+      ${esc(c.text)}</p>`).join("")}</details>` : "") +
+    (r.ranked.length > 3 ? `<details><summary>All ${r.ranked.length} accepted hypotheses, in tournament order</summary>
+      <ol>${r.ranked.map(h => `<li>${esc(h.fields.hypothesis)} <span class="muted">(${src(h.paper)})</span></li>`).join("")}</ol></details>` : "");
+}
+
+loadHistory().then(() => location.hash.length > 1 && openRun(location.hash.slice(1)));
+</script>
+</body>
+</html>
