@@ -220,11 +220,28 @@ def queue_position(submitted: float) -> int:
     return max(0, ahead + running - MAX_PARALLEL + 1)
 
 
+def last_drafts(paper: dict[str, Any]) -> list[dict[str, Any]]:
+    """A paper's hypotheses of its last critique round, each with the critic's verdict: the accepted ones (some may
+    have been merged as near-duplicates before the tournament) and, for a dropped paper, its final rejected drafts."""
+    rounds = [r for r in paper.get("rounds") or [] if r.get("hypotheses")]
+    if not rounds:
+        return []
+    last = rounds[-1]
+    out = []
+    for hy, review in zip(last["hypotheses"], last.get("reviews") or []):
+        out.append({"round": last["round"], "accepted": bool(review.get("accepted")),
+                    "builds_on": hy.get("builds_on", ""), "what_is_new": hy.get("what_is_new", ""),
+                    "fields": {k: v for k, v in hy.items() if k not in ("id", "builds_on", "what_is_new")},
+                    "review": {**{c: review.get(c) for c in LA.P.CRITERIA}, "fix": review.get("fix", "")}})
+    return out
+
+
 def slim_result(result: dict[str, Any]) -> dict[str, Any]:
-    """What the page shows: no per-round logs (the conversation view has them) and no per-paper backgrounds."""
+    """What the page shows: no per-round logs (the conversation view has them) and no per-paper backgrounds; each
+    paper's last-round hypotheses with their verdicts."""
     out = {k: v for k, v in result.items() if k != "per_paper"}
-    out["per_paper"] = [{k: p.get(k) for k in ("paper", "title", "grade", "n_rounds", "n_accepted")}
-                        for p in result.get("per_paper") or []]
+    out["per_paper"] = [{**{k: p.get(k) for k in ("paper", "title", "grade", "n_rounds", "n_accepted")},
+                         "drafts": last_drafts(p)} for p in result.get("per_paper") or []]
     return out
 
 

@@ -33,7 +33,15 @@ def fake_run(query, cutoff, n_papers, max_rounds, emit):  # noqa: ANN001, ANN201
     emit({"type": "call", "n": 1, "role": "generator", "model": "m", "paper": "PMC1", "seconds": 1, "summary": "s",
           "input": {"q": query}, "output": {"hypotheses": []}, "system": "sys"})
     RELEASE.wait(10)
-    return {"final": {"hypothesis": "H"}, "ranked": [], "papers": [], "per_paper": [{"paper": "PMC1", "rounds": [1]}],
+    review = {"sound": {"pass": True, "reason": "r"}, "testable": {"pass": True, "reason": "r"},
+              "beyond_paper": {"pass": True, "reason": "r"}, "fix": "", "accepted": True}
+    rejected = {**review, "testable": {"pass": False, "reason": "no control"}, "fix": "add one", "accepted": False}
+    rounds = [{"round": 1, "verdicts": []},
+              {"round": 2, "verdicts": [], "hypotheses": [{"id": "H1", "hypothesis": "H", "builds_on": "b"},
+                                                         {"id": "H2", "hypothesis": "G", "what_is_new": "w"}],
+               "reviews": [review, rejected]}]
+    return {"final": {"hypothesis": "H"}, "ranked": [], "papers": [],
+            "per_paper": [{"paper": "PMC1", "rounds": rounds, "background_items": ["big"], "n_accepted": 1}],
             "calls": 1, "minutes": 0.1, "tokens": {"prompt": 10, "completion": 5}}
 
 
@@ -87,8 +95,12 @@ class PublicAppTests(unittest.TestCase):
             self.assertNotIn("output", call)  # the light list; the full call is fetched on demand
             self.assertEqual(alice.get(f"/api/runs/{rid}/events/{call['seq']}").json()["system"], "sys")
             self.assertEqual(bob.get(f"/api/runs/{rid}/events/{call['seq']}").status_code, 404)
-            self.assertEqual(job["result"]["per_paper"], [{"paper": "PMC1", "title": None, "grade": None,
-                                                          "n_rounds": None, "n_accepted": None}])
+            paper = job["result"]["per_paper"][0]
+            self.assertNotIn("rounds", paper)
+            self.assertEqual([(d["fields"], d["accepted"], d["round"]) for d in paper["drafts"]],
+                             [({"hypothesis": "H"}, True, 2), ({"hypothesis": "G"}, False, 2)])
+            self.assertEqual(paper["drafts"][1]["review"]["testable"]["reason"], "no control")
+            self.assertEqual(paper["drafts"][1]["what_is_new"], "w")
             scores = {"plausibility": 4, "testability": 3, "usefulness": 5, "novelty": 2}
             self.assertEqual(alice.post(f"/api/runs/{rid}/rating", json={**scores, "novelty": 6}).status_code, 400)
             self.assertEqual(bob.post(f"/api/runs/{rid}/rating", json=scores).status_code, 404)

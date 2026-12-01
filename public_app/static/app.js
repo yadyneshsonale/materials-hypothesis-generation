@@ -228,6 +228,18 @@ function hypBlock(h) {
     ${h.what_is_new ? `<dt>What is new</dt><dd>${esc(h.what_is_new)}</dd>` : ""}</dl>`;
 }
 
+function points(r, h, i) {
+  const t = r.tournament || {}, n = r.ranked.length, c = parseInt(String(h.label).slice(1)) - 1;
+  if (t.format === "single") return "the only accepted hypothesis";
+  if (t.format === "round_robin") return `tournament: won ${t.points[i]} of ${n - 1} matches`;
+  if (t.format === "swiss+round_robin") return (i < (t.final_points || []).length
+    ? `final round: ${t.final_points[i]} of ${t.final_points.length - 1} · ` : "") + `Swiss rounds: ${t.swiss_points[c]} of 5`;
+  return "";
+}
+
+const verdict = rv => ["sound", "testable", "beyond_paper"].map(k =>
+  `<span class="${rv[k]?.pass ? "ok" : "bad"}">${rv[k]?.pass ? "✓" : "✗"} ${k.replace("_", " ")}</span>`).join(" · ");
+
 function renderFinal(job) {
   if (job.status === "failed") { $("final").innerHTML = `<p class="bad">${esc(job.error)}</p>`; return; }
   if (job.status !== "done") {
@@ -238,17 +250,44 @@ function renderFinal(job) {
   const r = job.result, s = r.summary || {};
   const src = pm => `P${papersById[pm] ?? "?"}: ${esc((r.papers.find(p => p.pmcid === pm) || {}).title || pm)}`;
   const tokens = r.tokens ? ` · ${Math.round((r.tokens.prompt + r.tokens.completion) / 1000)}k tokens` : "";
+  const inTournament = new Set(r.ranked.map(h => h.fields.hypothesis));
+  const drafts = (r.per_paper || []).flatMap(p => (p.drafts || []).map(d => ({...d, paper: p.paper})));
+  const merged = drafts.filter(d => d.accepted && !inTournament.has(d.fields.hypothesis));
+  const rejected = drafts.filter(d => !d.accepted);
+  const others = r.ranked.slice(1);
+  const top = r.ranked[0];
   $("final").innerHTML = `<p class="muted">${esc(r.models?.agents || r.agent_model || "")} · ${r.calls} model calls${tokens} ·
       ${r.minutes} min · ${s.accepted} accepted hypotheses from ${s.papers_with_accepted} of ${s.papers} papers → tournament
-      (${(r.matches || []).length} matches)${r.tournament?.rank1_tied ? " · rank 1 tied with rank 2" : ""}</p>` +
-    r.ranked.slice(0, 3).map((h, i) => `<div class="rank"><h3>${i === 0 ? "Final hypothesis (rank 1)" : `Rank ${i + 1}`}
-        <span class="muted" style="font-weight:normal">· from ${src(h.paper)} · accepted in round ${esc(h.round)}</span></h3>
-        ${i === 0 ? hypBlock(h) : `<details><summary>${esc(h.fields.hypothesis)}</summary>${hypBlock(h)}</details>`}</div>`).join("") +
+      (${(r.matches || []).length} matches)${r.tournament?.rank1_tied ? " · rank 1 tied with rank 2" : ""}</p>
+    <div class="rank"><h3>Final hypothesis (rank 1) <span class="muted" style="font-weight:normal">· from ${src(top.paper)} ·
+      accepted in round ${esc(top.round)} · ${esc(points(r, top, 0))}</span></h3>${hypBlock(top)}</div>` +
     ((r.cited_evidence || []).length ? `<details><summary>Evidence cited by the final hypothesis (${r.cited_evidence.length})</summary>
       ${r.cited_evidence.map(c => `<p><b>${esc(c.source || c.record_id)}</b> <span class="muted">${esc(c.record_id)}</span><br>
       ${esc(c.text)}</p>`).join("")}</details>` : "") +
-    (r.ranked.length > 3 ? `<details><summary>All ${r.ranked.length} accepted hypotheses, in tournament order</summary>
-      <ol>${r.ranked.map(h => `<li>${esc(h.fields.hypothesis)} <span class="muted">(${src(h.paper)})</span></li>`).join("")}</ol></details>` : "");
+    `<h3 style="font-size:15px;margin:16px 0 6px">Other accepted hypotheses (${others.length + merged.length})
+       ${others.length + merged.length ? '<button class="small" id="expandAcc">expand all</button>' : ""}</h3>` +
+    (others.length + merged.length ? others.map((h, i) => `<div class="rank"><details class="acc"><summary><b>Rank ${i + 2}</b> ·
+        ${esc(h.fields.hypothesis)} <span class="muted">· ${src(h.paper)} · accepted in round ${esc(h.round)} ·
+        ${esc(points(r, h, i + 1))}</span></summary>${hypBlock(h)}</details></div>`).join("") +
+      merged.map(d => `<div class="rank" style="border-left-color:#999"><details class="acc"><summary><b>Not in the tournament</b>
+        (a near-duplicate of a hypothesis above) · ${esc(d.fields.hypothesis)} <span class="muted">· ${src(d.paper)} ·
+        accepted in round ${esc(d.round)}</span></summary>${hypBlock(d)}</details></div>`).join("")
+      : `<p class="muted">The critic accepted no other hypothesis: ${s.papers - s.papers_with_accepted} of ${s.papers} papers
+         were dropped after their round limit.</p>`) +
+    (rejected.length ? `<label class="toggle" style="margin-top:12px"><input type="checkbox" id="showRejected">
+        Also show the ${rejected.length} hypotheses the critic rejected in each paper's last round, with its reasons</label>
+      <div id="rejectedBox" hidden>${rejected.map(d => `<div class="rank" style="border-left-color:var(--bad)"><details class="acc">
+        <summary>${esc(d.fields.hypothesis)} <span class="muted">· ${src(d.paper)} · round ${esc(d.round)}</span><br>
+        <span class="small">${verdict(d.review)}</span></summary>${hypBlock(d)}
+        <dl class="hyp"><dt>Critic</dt><dd>${["sound", "testable", "beyond_paper"].filter(k => d.review[k] && !d.review[k].pass)
+          .map(k => `<b>${k.replace("_", " ")}:</b> ${esc(d.review[k].reason)}`).join("<br>")}
+          ${d.review.fix ? `<br><b>Suggested fix:</b> ${esc(d.review.fix)}` : ""}</dd></dl></details></div>`).join("")}</div>` : "");
+  if ($("expandAcc")) $("expandAcc").onclick = () => {
+    const open = $("expandAcc").textContent === "expand all";
+    document.querySelectorAll("#final details.acc").forEach(d => d.open = open);
+    $("expandAcc").textContent = open ? "collapse all" : "expand all";
+  };
+  if ($("showRejected")) $("showRejected").onchange = () => $("rejectedBox").hidden = !$("showRejected").checked;
 }
 
 function buildRatingForm() {
