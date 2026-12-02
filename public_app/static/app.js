@@ -219,7 +219,8 @@ const short = (t, n = 260) => { t = String(t ?? ""); return t.length > n ? t.sli
 async function renderChat() {
   const paper = $("cPaper").value;
   if (!paper) { $("chat").innerHTML = '<p class="empty">No papers yet.</p>'; return; }
-  const n = events.filter(e => e.type === "call" && e.paper === paper && (e.role.startsWith("generator") || e.role === "critic")).length;
+  const n = events.filter(e => e.paper === paper && (e.type === "context" ||
+    (e.type === "call" && (e.role.startsWith("generator") || e.role === "critic")))).length;
   if (chatState.paper === paper && chatState.n === n) return;
   if (chatBusy) { chatPending = true; return; }
   chatBusy = true;
@@ -266,7 +267,8 @@ async function renderChat() {
   if (pp && !pp.n_accepted) msgs.push(`<div class="note bad">No hypothesis accepted after ${pp.n_rounds} rounds: this paper was dropped</div>`);
   else if (!pp && ["queued", "running"].includes(lastJob?.status) && !msgs.join("").includes("note ok"))
     msgs.push('<div class="note">…</div>');
-  box.innerHTML = msgs.join("") || '<p class="empty">The generator has not replied for this paper yet.</p>';
+  if (!data.messages.length) msgs.push('<p class="empty">The generator has not replied for this paper yet.</p>');
+  box.innerHTML = contextBlock(data.context) + msgs.join("");
   if (firstView) box.scrollTop = 0;
   else if (atBottom) box.scrollTop = box.scrollHeight;
 }
@@ -430,6 +432,27 @@ async function loadSessions() {
       <td><button class="small" data-open="${esc(r.id)}">Open</button></td></tr>`).join("") + "</table>"
     : '<p class="empty">No sessions yet. Ask a question to start.</p>';
   document.querySelectorAll("[data-open]").forEach(b => b.onclick = () => openRun(b.dataset.open));
+}
+
+function contextBlock(ctx) {
+  if (!ctx) return "";
+  const passages = ctx.paper_passages || [], bg = ctx.background || [];
+  const kg = bg.filter(b => /MatKG/i.test(b.source || "")), texts = bg.filter(b => !/MatKG/i.test(b.source || ""));
+  const chars = passages.reduce((a, p) => a + String(p.text || "").length, 0);
+  const item = b => `<div class="pass"><span class="muted small">${esc(b.source || "")}${b.section ? " · " + esc(b.section) : ""}
+    · <code>${esc(b.record_id)}</code></span><div>${esc(b.text)}</div></div>`;
+  return `<div class="ctx"><div class="who"><b>Retrieved context</b> · what the generator and the critic both read for this paper
+      (the critic never sees the question)</div>
+    <details><summary><b>Paper</b>: ${passages.length} passages of the full text · ${Math.round(chars / 1000)}k characters</summary>
+      ${passages.map(item).join("") || '<p class="muted">The full text is not available.</p>'}</details>
+    <details><summary><b>Background</b>: ${texts.length} teaching-text passages (DoITPoMS, MIT OCW, LibreTexts, Wikipedia)</summary>
+      ${texts.map(item).join("") || '<p class="muted">None.</p>'}</details>
+    <details><summary><b>Knowledge graph</b>: ${kg.length} MatKG co-occurrence facts</summary>${kg.map(item).join("") ||
+      '<p class="muted">None.</p>'}</details>
+    ${ctx.source === "stored" ? '<p class="muted small">This run is from before the context was recorded in full: the background ' +
+      'items are those stored with the result, and the paper passages are rebuilt from the cached full text.</p>' : ""}
+    ${ctx.source === "recomputed" ? '<p class="muted small">This run failed before its context was recorded: it was recomputed with ' +
+      'the same functions and inputs, so it may differ slightly from what the agents saw.</p>' : ""}</div>`;
 }
 
 let ALL = [];

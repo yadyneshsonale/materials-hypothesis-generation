@@ -29,6 +29,7 @@ import live_agent as LA  # noqa: E402 - after the environment above
 import llm_client as lc  # noqa: E402
 
 import asyncio  # noqa: E402
+import datetime as dt  # noqa: E402
 import contextlib  # noqa: E402
 import csv  # noqa: E402
 import hashlib  # noqa: E402
@@ -245,7 +246,7 @@ def slim_result(result: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-LIGHT_DROP = ("input", "output", "system")
+LIGHT_DROP = ("input", "output", "system", "paper_passages", "background")
 
 
 def light(event: dict[str, Any]) -> dict[str, Any]:
@@ -302,6 +303,7 @@ async def lifespan(_: FastAPI):  # noqa: ANN201
     for _ in range(MAX_PARALLEL):
         threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=backups, daemon=True).start()
+    threading.Thread(target=warm_contexts, daemon=True).start()
     yield
 
 
@@ -553,7 +555,68 @@ def chat(request: Request, rid: str, paper: str) -> dict[str, Any]:
                                 "accepted": all(v["pass"] for v in verdict.values())})
             messages.append({**base, "kind": "critic", "reviews": reviews,
                              **{k: out.get(k) or [] for k in ("paper_did", "paper_reported", "paper_proposed")}})
-    return {"paper": paper, "messages": messages}
+    return {"paper": paper, "messages": messages, "context": paper_context(rid, paper)}
+
+
+def paper_context(rid: str, paper: str) -> dict[str, Any] | None:
+    """The paper passages and background the paper's generator and critic read (recorded since 2 Dec). Older runs:
+    a finished run's stored background record IDs, with the teaching-text passages in full from the corpus, and the
+    paper's passages rebuilt from the cached full text by the same function; a failed run (nothing stored) has its
+    context recomputed with the same functions and inputs."""
+    row = q1("SELECT data FROM run_events WHERE run_id=? AND type='context' AND json_extract(data, '$.paper')=?",
+             rid, paper)
+    if row:
+        event = json.loads(row["data"])
+        return {"paper_passages": event.get("paper_passages") or [], "background": event.get("background") or [],
+                "source": "recorded"}
+    run = q1("SELECT query, submitted, papers_json, result_json FROM runs WHERE id=?", rid)
+    card = next((p for p in json.loads(run["papers_json"] or "[]") if p.get("pmcid") == paper), None) if run else None
+    if card is None:
+        return None
+    result = json.loads(run["result_json"]) if run["result_json"] else {}
+    log = next((p for p in result.get("per_paper") or [] if p.get("paper") == paper), None)
+    if log is None:
+        return {**rebuild_context(run["query"], run["submitted"], card), "source": "recomputed"}
+    texts = {r["record_id"]: r for r in LA.P.MT.load()}
+    background = [{**b, "text": texts[b["record_id"]]["text"]} if b.get("record_id") in texts else b
+                  for b in log.get("background_items") or []]
+    return {"paper_passages": paper_passages(card), "background": background, "source": "stored"}
+
+
+def paper_passages(card: dict[str, Any]) -> list[dict[str, Any]]:
+    entry = {"pmcid": card["pmcid"], "title": card.get("title", ""), "doi": card.get("doi"), "latest_date": "",
+             "dates": {}}
+    try:
+        return [LA.P.item(r) for r in LA.P.paper_text(entry)]
+    except Exception:  # noqa: BLE001 - the cached full text may be missing
+        return []
+
+
+_REBUILT: dict[tuple[str, float, str], dict[str, Any]] = {}
+
+
+def rebuild_context(query: str, submitted: float, card: dict[str, Any]) -> dict[str, Any]:
+    key = (query, submitted, card["pmcid"])
+    if key not in _REBUILT:
+        cutoff = (dt.date.fromtimestamp(submitted) + dt.timedelta(days=1)).isoformat()  # as live_agent.run set it
+        entry = {"pmcid": card["pmcid"], "title": card.get("title", "")}
+        harness = LA.LiveHarness(query, cutoff, lambda event: None, production=True)
+        background = LA.P.text_records(query, entry, cutoff) + LA.P.kg_records(harness, entry)
+        _REBUILT[key] = {"paper_passages": paper_passages(card), "background": [LA.P.item(r) for r in background]}
+    return _REBUILT[key]
+
+
+def warm_contexts() -> None:
+    """Recompute, once at startup, the contexts of failed runs from before the context was recorded (slow)."""
+    for run in qall("SELECT id, query, submitted, papers_json FROM runs WHERE status='failed' AND result_json IS NULL "
+                    "AND papers_json IS NOT NULL"):
+        if q1("SELECT 1 FROM run_events WHERE run_id=? AND type='context'", run["id"]):
+            continue
+        for card in json.loads(run["papers_json"]):
+            try:
+                rebuild_context(run["query"], run["submitted"], card)
+            except Exception:  # noqa: BLE001 - shown as unavailable later
+                traceback.print_exc()
 
 
 @app.get("/api/runs/{rid}/events/{seq}")

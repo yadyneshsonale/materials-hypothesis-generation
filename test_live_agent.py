@@ -73,6 +73,21 @@ class LiveAgentTests(unittest.TestCase):
         self.assertEqual(events[-1]["model"], LA.PROD_FALLBACK)
         self.assertEqual(LA._PROD_REMAP[LA.FS.SCREEN_MODEL], "screen")
 
+    def test_each_papers_context_is_reported_once_from_its_first_generator_call(self) -> None:
+        original = LA.H.Harness.ask
+        LA.H.Harness.ask = lambda h, role, model, system, payload, max_out=None: {"hypotheses": []}
+        try:
+            events = []
+            h = LA.LiveHarness("q", "2099-01-01", events.append, production=True)
+            payload = {"paper": [{"record_id": "PMC7::web::000::x", "text": "t"}], "background": [{"record_id": "b"}]}
+            for role in ("generator", "critic", "generator_revise"):
+                h.ask(role, "o3mini", "s", payload)
+        finally:
+            LA.H.Harness.ask = original
+        context = [e for e in events if e["type"] == "context"]
+        self.assertEqual(len(context), 1)
+        self.assertEqual((context[0]["paper"], context[0]["background"]), ("PMC7", [{"record_id": "b"}]))
+
     def test_parallel_searches_and_screen_match_the_sequential_ones(self) -> None:
         def fake_search(query, limit, core=False):  # noqa: ANN001, ANN202 - hits depend on the query, few for 3 groups
             n = 1 if query.count("TITLE_ABS") >= 3 else 4

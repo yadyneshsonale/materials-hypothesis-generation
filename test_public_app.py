@@ -30,6 +30,8 @@ def fake_run(query, cutoff, n_papers, max_rounds, emit):  # noqa: ANN001, ANN201
     assert cutoff is None  # production: no knowledge cutoff
     emit({"type": "stage", "stage": "plan", "text": "planning"})
     emit({"type": "papers", "papers": [{"pmcid": "PMC1", "title": "t"}], "retrieval": {"found": 1}})
+    emit({"type": "context", "paper": "PMC1", "paper_passages": [{"record_id": "PMC1::web::000", "text": "body"}],
+          "background": [{"record_id": "KG1", "source": "MatKG co-occurrence", "text": "fact"}]})
     emit({"type": "call", "n": 1, "role": "generator", "model": "m", "paper": "PMC1", "seconds": 1, "summary": "s",
           "input": {"q": query}, "output": {"hypotheses": []}, "system": "sys"})
     emit({"type": "call", "n": 2, "role": "critic", "model": "m", "paper": "PMC1", "seconds": 2, "summary": "s",
@@ -117,6 +119,11 @@ class PublicAppTests(unittest.TestCase):
             self.assertEqual(bob.get("/api/runs").json(), [])
             chat = alice.get(f"/api/runs/{rid}/chat", params={"paper": "PMC1"}).json()["messages"]
             self.assertEqual([m["kind"] for m in chat], ["generator", "critic"])
+            context = alice.get(f"/api/runs/{rid}/chat", params={"paper": "PMC1"}).json()["context"]
+            self.assertEqual((context["paper_passages"][0]["text"], context["background"][0]["text"],
+                              context["source"]), ("body", "fact", "recorded"))
+            light = next(e for e in alice.get(f"/api/runs/{rid}").json()["events"] if e["type"] == "context")
+            self.assertNotIn("paper_passages", light)  # polling never sends the context itself
             self.assertEqual((chat[1]["reviews"][0]["testable"]["reason"], chat[1]["reviews"][0]["accepted"]),
                              ("no control", False))
             self.assertEqual(bob.get(f"/api/runs/{rid}/chat", params={"paper": "PMC1"}).status_code, 404)

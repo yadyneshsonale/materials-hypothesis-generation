@@ -125,6 +125,7 @@ class LiveHarness(H.Harness):
         self.production = production
         self.tokens = {"prompt": 0, "completion": 0, "calls": 0}
         self._lock = threading.Lock()
+        self._context_sent: set[str] = set()
 
     def _count(self, usage: dict[str, Any]) -> None:
         with self._lock:
@@ -132,8 +133,22 @@ class LiveHarness(H.Harness):
             self.tokens["completion"] += int(usage.get("completion_tokens") or 0)
             self.tokens["calls"] += 1
 
+    def _report_context(self, payload: dict[str, Any]) -> None:
+        """Once per paper, the context its generator and critic read: the paper's passages and the background."""
+        paper = _paper_of(payload)
+        if not paper or "background" not in payload:
+            return
+        with self._lock:
+            if paper in self._context_sent:
+                return
+            self._context_sent.add(paper)
+        self.emit({"type": "context", "paper": paper, "paper_passages": payload.get("paper") or [],
+                   "background": payload.get("background") or []})
+
     def ask(self, role: str, model: str, system: str, payload: dict[str, Any], max_out: int | None = None) -> Any:
         started = time.time()
+        if role.startswith("generator"):
+            self._report_context(payload)
         if self.production:
             model = _PROD_REMAP.get(model, model)
             system = decutoff(system)
