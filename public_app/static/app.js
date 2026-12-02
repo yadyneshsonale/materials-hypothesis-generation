@@ -38,9 +38,17 @@ async function init() {
   $("n").value = ME.limits.n_papers[2]; $("r").value = ME.limits.max_rounds[2];
   buildRatingForm();
   estimate();
+  if (ME.admin) $("tabAll").hidden = false;
+  if (ME.readonly) {  // the admin without a user account: viewing only
+    $("tabAsk").textContent = "Session"; $("tabSessions").hidden = true;
+    document.querySelector("#askView .card h2").textContent = "Research question (asked by the user)";
+    $("samples").hidden = true; setFormLocked(true); $("new").hidden = true;
+  }
   if (!ME.welcomed) $("help").hidden = false;
   const fromHash = location.hash.length > 1 ? location.hash.slice(1) : null;
-  if (fromHash) openRun(fromHash);
+  if (fromHash === "all" && ME.admin) showTab("all");
+  else if (fromHash) openRun(fromHash);
+  else if (ME.readonly) showTab("all");
   else {
     const runs = await api("/api/runs");
     const active = runs.find(r => ["queued", "running"].includes(r.status));
@@ -49,10 +57,13 @@ async function init() {
 }
 
 function showTab(name) {
-  $("askView").hidden = name !== "ask"; $("sessionsView").hidden = name !== "sessions";
+  $("askView").hidden = name !== "ask"; $("sessionsView").hidden = name !== "sessions"; $("allView").hidden = name !== "all";
   $("tabAsk").classList.toggle("active", name === "ask"); $("tabSessions").classList.toggle("active", name === "sessions");
+  $("tabAll").classList.toggle("active", name === "all");
   if (name === "sessions") loadSessions();
+  if (name === "all") { history.replaceState(null, "", "#all"); loadAll(); }
 }
+$("tabAll").onclick = () => showTab("all");
 $("tabAsk").onclick = () => showTab("ask");
 $("tabSessions").onclick = () => showTab("sessions");
 $("helpLink").onclick = e => { e.preventDefault(); $("help").hidden = false; };
@@ -79,7 +90,7 @@ $("new").onclick = () => newQuestion();
 
 function setFormLocked(locked) {
   $("query").readOnly = locked; $("n").disabled = $("r").disabled = locked;
-  $("go").hidden = locked; $("go").disabled = false; $("new").hidden = !locked;
+  $("go").hidden = locked; $("go").disabled = false; $("new").hidden = !locked || (ME && ME.readonly);
   document.querySelectorAll("[data-preset]").forEach(b => b.disabled = locked);
 }
 
@@ -91,12 +102,14 @@ function newQuestion() {
   $("final").innerHTML = '<p class="empty">Ask a question to see the agents\' hypothesis.</p>';
   $("papers").innerHTML = '<p class="empty">No papers yet.</p>'; $("retrieval").innerHTML = "";
   $("events").innerHTML = '<p class="empty">No interactions yet.</p>'; $("convSummary").textContent = "";
+  $("chat").innerHTML = '<p class="empty">No messages yet.</p>'; $("ownerCard").hidden = true;
   estimate();
 }
 
 function openRun(id) {
   showTab("ask");
-  current = id; events = []; lastJob = null; papersById = {};
+  current = id; events = []; lastJob = null; papersById = {}; chatState = {paper: null, n: -1};
+  $("chat").innerHTML = '<p class="empty">No messages yet.</p>'; $("ownerCard").hidden = true;
   const gen = ++pollGen;
   history.replaceState(null, "", "#" + id);
   setFormLocked(true);
@@ -118,8 +131,17 @@ async function poll(gen, first) {
   if (gen !== pollGen) return;
   events.push(...job.events); lastJob = job;
   $("query").value = job.query; $("n").value = job.n_papers; $("r").value = job.max_rounds; estimate();
+  if (job.owner && !job.mine) {
+    $("ownerCard").hidden = false;
+    $("ownerCard").innerHTML = `<b>Viewing ${esc(job.owner.name)}'s session</b> <span class="muted">(${esc(job.owner.email)}) ·
+      submitted ${esc(when(job.submitted))} · read-only</span> · <a href="#all" id="backAll">back to all sessions</a>
+      ${job.rating ? `<br>Their rating: plausibility ${job.rating.plausibility}, testability ${job.rating.testability},
+        usefulness ${job.rating.usefulness}, novelty ${job.rating.novelty}${job.rating.comment ? ` · “${esc(job.rating.comment)}”` : ""}`
+        : '<br><span class="muted">Not rated by the user.</span>'}`;
+    $("backAll").onclick = e => { e.preventDefault(); pollGen++; showTab("all"); };
+  }
   renderStatus(job); renderPapers(job); renderEvents(); renderFinal(job);
-  if (job.status === "done") showRating(job);
+  if (job.status === "done" && job.mine !== false) showRating(job);
   if (["queued", "running"].includes(job.status)) poll(gen, false);
 }
 
@@ -167,6 +189,10 @@ function renderPapers(job) {
   $("fPaper").innerHTML = '<option value="">all</option>' + papers.map((p, i) =>
     `<option value="${esc(p.pmcid)}">P${i + 1} · ${esc(p.title.slice(0, 50))}</option>`).join("");
   $("fPaper").value = sel;
+  const csel = $("cPaper").value;
+  $("cPaper").innerHTML = papers.map((p, i) => `<option value="${esc(p.pmcid)}">P${i + 1} · ${esc(p.title.slice(0, 60))} — ${
+    esc(outcome(p.pmcid, job).replace(/<[^>]+>/g, ""))}</option>`).join("");
+  $("cPaper").value = csel && papersById[csel] ? csel : papers[0].pmcid;
   $("papers").innerHTML = `<table><tr><th>#</th><th>Paper</th><th>Relevance</th><th>Outcome</th></tr>` +
     papers.map((p, i) => `<tr><td>P${i + 1}</td><td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a><br>
       <span class="muted">${esc(p.first_author)} · ${esc(p.journal)} · ${esc(p.date)}</span></td>
@@ -175,8 +201,75 @@ function renderPapers(job) {
 }
 
 // ------------------------------------------------------------------ conversation
+let convView = "chat", chatState = {paper: null, n: -1}, chatBusy = false, chatPending = false;
 $("showConv").onchange = () => { $("convBox").hidden = !$("showConv").checked; renderEvents(); };
 $("fRole").onchange = $("fPaper").onchange = () => renderEvents();
+$("cPaper").onchange = () => { chatState.n = -1; renderChat(); };
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => {
+  convView = b.dataset.view;
+  document.querySelectorAll("[data-view]").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll(".chatOnly, #cPaperBox").forEach(e => e.hidden = convView !== "chat");
+  document.querySelectorAll(".rawOnly").forEach(e => e.hidden = convView !== "raw");
+  renderEvents();
+});
+
+const CRIT = [["sound", "sound"], ["testable", "testable"], ["beyond_paper", "beyond paper"]];
+const short = (t, n = 260) => { t = String(t ?? ""); return t.length > n ? t.slice(0, n) + "…" : t; };
+
+async function renderChat() {
+  const paper = $("cPaper").value;
+  if (!paper) { $("chat").innerHTML = '<p class="empty">No papers yet.</p>'; return; }
+  const n = events.filter(e => e.type === "call" && e.paper === paper && (e.role.startsWith("generator") || e.role === "critic")).length;
+  if (chatState.paper === paper && chatState.n === n) return;
+  if (chatBusy) { chatPending = true; return; }
+  chatBusy = true;
+  const run = current;
+  let data = null;
+  try { data = await api(`/api/runs/${run}/chat?paper=${encodeURIComponent(paper)}`); } catch (e) { /* retried later */ }
+  chatBusy = false;
+  if (!data || run !== current || paper !== $("cPaper").value) {
+    if (chatPending || (data && run === current)) { chatPending = false; renderChat(); }
+    return;
+  }
+  chatPending = false;
+  const firstView = chatState.paper !== paper;
+  chatState = {paper, n};
+  const box = $("chat"), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+  let round = 0;
+  const msgs = data.messages.map(m => {
+    const head = `<span class="muted">${esc(m.model || "")} · ${esc(m.seconds)} s</span>`;
+    if (m.kind === "generator") {
+      const what = m.role === "generator_revise" ? `revised hypotheses for round ${round + 1}` :
+        round ? "new hypotheses" : "first hypotheses";
+      return `<div class="msg gen"><div class="who"><b>Generator</b> · ${what} · ${head}</div>` +
+        (m.hypotheses.length ? m.hypotheses.map((h, i) => `<div class="item"><span class="lbl">H${i + 1}</span>${esc(h.hypothesis)}
+          ${h.intervention ? `<div class="sub"><b>Intervention:</b> ${esc(short(h.intervention))}</div>` : ""}
+          ${h.what_is_new ? `<div class="sub"><b>What is new:</b> ${esc(short(h.what_is_new))}</div>` : ""}
+          <details><summary>full hypothesis</summary>${hypBlock(h)}</details></div>`).join("")
+          : '<div class="muted">(no valid hypotheses in this reply)</div>') + "</div>";
+    }
+    round += 1;
+    const found = ["paper_did", "paper_reported", "paper_proposed"].some(k => (m[k] || []).length);
+    const accepted = m.reviews.filter(r => r.accepted).length;
+    return `<div class="msg crit"><div class="who"><b>Critic</b> · round ${round} review · ${head}</div>` +
+      (found ? `<details style="margin:0 0 4px"><summary>What the critic found in the paper</summary>${
+        [["paper_did", "Did"], ["paper_reported", "Reported"], ["paper_proposed", "Proposed as future work"]].map(([k, l]) =>
+          (m[k] || []).length ? `<b>${l}:</b><ul>${m[k].map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "").join("")}</details>` : "") +
+      m.reviews.map(r => `<div class="item"><span class="lbl">${esc(r.id || "?")}</span>${CRIT.map(([k, l]) =>
+          `<span class="v ${r[k].pass ? "ok" : "bad"}">${r[k].pass ? "✓" : "✗"} ${l}</span>`).join("")}${r.accepted ? '<span class="acc-badge">accepted</span>' : ""}
+        ${CRIT.filter(([k]) => !r[k].pass && r[k].reason).map(([k, l]) => `<div class="sub"><b>${l}:</b> ${esc(r[k].reason)}</div>`).join("")}
+        ${!r.accepted && r.fix ? `<div class="sub"><b>Fix:</b> ${esc(r.fix)}</div>` : ""}
+        ${!r.accepted && r.evidence_quote ? `<details><summary>quoted evidence</summary>${esc(r.evidence_quote)}</details>` : ""}</div>`).join("") +
+      "</div>" + (accepted ? `<div class="note ok">${accepted} hypothesis${accepted > 1 ? "es" : ""} accepted in round ${round}</div>` : "");
+  });
+  const pp = lastJob?.result?.per_paper?.find(p => p.paper === paper);
+  if (pp && !pp.n_accepted) msgs.push(`<div class="note bad">No hypothesis accepted after ${pp.n_rounds} rounds: this paper was dropped</div>`);
+  else if (!pp && ["queued", "running"].includes(lastJob?.status) && !msgs.join("").includes("note ok"))
+    msgs.push('<div class="note">…</div>');
+  box.innerHTML = msgs.join("") || '<p class="empty">The generator has not replied for this paper yet.</p>';
+  if (firstView) box.scrollTop = 0;
+  else if (atBottom) box.scrollTop = box.scrollHeight;
+}
 
 function renderEvents() {
   const calls = events.filter(e => e.type === "call");
@@ -185,6 +278,7 @@ function renderEvents() {
   $("convSummary").textContent = calls.length ? `${calls.length} model calls: ` +
     Object.entries(byRole).map(([k, v]) => `${v} ${k}`).join(", ") : "";
   if (!$("showConv").checked) return;
+  if (convView === "chat") { renderChat(); return; }
   const role = $("fRole").value, paper = $("fPaper").value;
   const shown = events.filter(e => e.type === "stage" ? (!role && !paper)
     : e.type === "call" && (!role || e.role.startsWith(role)) && (!paper || e.paper === paper));
@@ -336,6 +430,30 @@ async function loadSessions() {
       <td><button class="small" data-open="${esc(r.id)}">Open</button></td></tr>`).join("") + "</table>"
     : '<p class="empty">No sessions yet. Ask a question to start.</p>';
   document.querySelectorAll("[data-open]").forEach(b => b.onclick = () => openRun(b.dataset.open));
+}
+
+let ALL = [];
+async function loadAll() {
+  ALL = await api("/api/runs?all=1");
+  renderAll();
+}
+$("allFilter").oninput = () => renderAll();
+function renderAll() {
+  const q = $("allFilter").value.trim().toLowerCase();
+  const rows = ALL.filter(r => !q || `${r.name} ${r.email} ${r.query}`.toLowerCase().includes(q));
+  const users = new Set(ALL.map(r => r.email)).size;
+  $("allCount").textContent = `${rows.length} of ${ALL.length} sessions · ${users} users · ` +
+    `${ALL.reduce((a, r) => a + (r.accepted || 0), 0)} accepted hypotheses`;
+  $("allSessions").innerHTML = rows.length ? `<table><tr><th>Submitted</th><th>User</th><th>Question</th><th>Status</th>
+      <th>Accepted</th><th>Final hypothesis</th><th>Rated</th><th></th></tr>` + rows.map(r => `<tr><td>${esc(when(r.submitted))}</td>
+      <td>${esc(r.name)}<br><span class="muted small">${esc(r.email)}</span></td>
+      <td>${esc(r.query)}<br><span class="muted small">${r.n_papers} papers, ≤ ${r.max_rounds} rounds</span></td>
+      <td>${esc(r.status)}${r.minutes ? `<br><span class="muted small">${r.minutes} min</span>` : ""}${r.error ?
+        `<br><span class="bad small">${esc(short(r.error, 120))}</span>` : ""}</td>
+      <td>${r.accepted ?? ""}</td><td>${esc(r.final)}</td><td>${r.rated ? "✓" : ""}</td>
+      <td><button class="small" data-open="${esc(r.id)}">Open</button></td></tr>`).join("") + "</table>"
+    : '<p class="empty">No sessions.</p>';
+  $("allSessions").querySelectorAll("[data-open]").forEach(b => b.onclick = () => openRun(b.dataset.open));
 }
 
 init().catch(e => console.error(e));

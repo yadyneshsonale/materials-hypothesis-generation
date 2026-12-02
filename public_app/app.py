@@ -346,9 +346,22 @@ def user_id(request: Request) -> int:
     return int(uid)
 
 
+def viewer(request: Request) -> tuple[int | None, bool]:
+    """(signed-in user id or None, admin). The admin (signed in at /admin) may view every run, read-only."""
+    uid = request.session.get("uid")
+    if uid and not q1("SELECT id FROM users WHERE id=?", uid):
+        uid = None
+    admin = bool(request.session.get("admin"))
+    if not uid and not admin:
+        raise HTTPException(401, "not signed in")
+    return (int(uid) if uid else None), admin
+
+
 def own_run(request: Request, rid: str) -> sqlite3.Row:
+    """The run, if the viewer owns it or is the admin."""
+    uid, admin = viewer(request)
     row = q1("SELECT * FROM runs WHERE id=?", rid)
-    if not row or row["user_id"] != user_id(request):
+    if not row or not (admin or row["user_id"] == uid):
         raise HTTPException(404, "unknown run")
     return row
 
@@ -412,17 +425,18 @@ def logout(request: Request) -> RedirectResponse:
 
 @app.get("/")
 def index(request: Request):  # noqa: ANN201
-    if not request.session.get("uid"):
+    if not request.session.get("uid") and not request.session.get("admin"):
         return RedirectResponse("/login", 303)
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/me")
 def me(request: Request) -> dict[str, Any]:
-    uid = user_id(request)
-    row = q1("SELECT name, email, welcomed FROM users WHERE id=?", uid)
-    return {"name": row["name"], "email": row["email"], "welcomed": bool(row["welcomed"]), "until": until_text(),
-            "limits": LIMITS, "samples": SAMPLES, "rating": RATING, "parallel": MAX_PARALLEL,
+    uid, admin = viewer(request)
+    row = q1("SELECT name, email, welcomed FROM users WHERE id=?", uid) if uid else None
+    who = {"name": row["name"], "email": row["email"], "welcomed": bool(row["welcomed"])} if row else \
+        {"name": "Admin", "email": "", "welcomed": True}
+    return {**who, "admin": admin, "readonly": row is None, "until": until_text(), "limits": LIMITS, "samples": SAMPLES, "rating": RATING, "parallel": MAX_PARALLEL,
             "models": {"agents": LA.PROD_MAIN, "fallback": LA.PROD_FALLBACK, "screen": LA.PROD_SCREEN}}
 
 
@@ -467,12 +481,18 @@ async def submit(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/runs")
-def my_runs(request: Request) -> list[dict[str, Any]]:
-    uid = user_id(request)
-    rows = qall("SELECT r.id, r.query, r.status, r.submitted, r.minutes, r.n_papers, r.max_rounds, "
-                "(SELECT COUNT(*) FROM ratings x WHERE x.run_id=r.id) rated, "
-                "json_extract(r.result_json, '$.final.hypothesis') final FROM runs r WHERE r.user_id=? "
-                "ORDER BY r.submitted DESC", uid)
+def my_runs(request: Request, all: int = 0) -> list[dict[str, Any]]:  # noqa: A002 - the query parameter's name
+    """The viewer's runs; with all=1, the admin gets every user's runs."""
+    uid, admin = viewer(request)
+    if all and not admin:
+        raise HTTPException(403, "admin only")
+    if not all and uid is None:
+        return []
+    rows = qall("SELECT r.id, r.query, r.status, r.submitted, r.minutes, r.n_papers, r.max_rounds, r.error, "
+                "u.name, u.email, (SELECT COUNT(*) FROM ratings x WHERE x.run_id=r.id) rated, "
+                "json_extract(r.result_json, '$.final.hypothesis') final, "
+                "json_extract(r.result_json, '$.summary.accepted') accepted FROM runs r JOIN users u ON u.id=r.user_id "
+                + ("" if all else "WHERE r.user_id=? ") + "ORDER BY r.submitted DESC", *([] if all else [uid]))
     return [{**dict(r), "rated": bool(r["rated"]), "final": (r["final"] or "")[:400]} for r in rows]
 
 
@@ -490,7 +510,50 @@ async def get_run(request: Request, rid: str, since: int = 0, wait: int = 0) -> 
                 break
             if time.time() - started >= 6 and q1("SELECT 1 FROM run_events WHERE run_id=? AND seq>=?", rid, since):
                 break
-    return run_payload(row, since)
+    out = run_payload(row, since)
+    uid, admin = viewer(request)
+    out["mine"] = row["user_id"] == uid
+    if admin:
+        owner = q1("SELECT name, email FROM users WHERE id=?", row["user_id"])
+        out["owner"] = dict(owner) if owner else None
+    return out
+
+
+CHAT_DROP = ("supporting_evidence_ids", "conflicting_evidence_ids", "citation_validation", "id")
+
+
+@app.get("/api/runs/{rid}/chat")
+def chat(request: Request, rid: str, paper: str) -> dict[str, Any]:
+    """One paper's generator and critic calls, in order, as compact chat messages."""
+    own_run(request, rid)
+    rows = qall("SELECT seq, data FROM run_events WHERE run_id=? AND type='call' AND json_extract(data, '$.paper')=? "
+                "ORDER BY seq", rid, paper)
+    messages = []
+    for row in rows:
+        event = json.loads(row["data"])
+        role = str(event.get("role", ""))
+        out = event.get("output") if isinstance(event.get("output"), dict) else {}
+        base = {"seq": row["seq"], "role": role, "model": event.get("model"), "seconds": event.get("seconds"),
+                "t": event.get("t")}
+        if role.startswith("generator"):
+            hyps = [{k: v for k, v in h.items() if k not in CHAT_DROP} for h in out.get("hypotheses") or []
+                    if isinstance(h, dict)]
+            messages.append({**base, "kind": "generator", "hypotheses": hyps})
+        elif role == "critic":
+            reviews = []
+            for review in out.get("reviews") or []:
+                if not isinstance(review, dict):
+                    continue
+                verdict = {c: {"pass": (review.get(c) or {}).get("pass") is True,
+                               "reason": str((review.get(c) or {}).get("reason", ""))}
+                           if isinstance(review.get(c), dict) else {"pass": False, "reason": ""}
+                           for c in LA.P.CRITERIA}
+                reviews.append({"id": review.get("id"), **verdict, "fix": review.get("fix", ""),
+                                "evidence_quote": review.get("evidence_quote", ""),
+                                "accepted": all(v["pass"] for v in verdict.values())})
+            messages.append({**base, "kind": "critic", "reviews": reviews,
+                             **{k: out.get(k) or [] for k in ("paper_did", "paper_reported", "paper_proposed")}})
+    return {"paper": paper, "messages": messages}
 
 
 @app.get("/api/runs/{rid}/events/{seq}")
@@ -505,6 +568,8 @@ def get_event(request: Request, rid: str, seq: int) -> dict[str, Any]:
 @app.post("/api/runs/{rid}/rating")
 async def rate(request: Request, rid: str) -> dict[str, Any]:
     row = own_run(request, rid)
+    if row["user_id"] != request.session.get("uid"):
+        raise HTTPException(403, "Only the person who asked the question can rate it.")
     if row["status"] != "done":
         raise HTTPException(400, "Only a finished run can be rated.")
     body = await request.json()
@@ -554,14 +619,16 @@ def admin(request: Request) -> HTMLResponse:
         "stops_at": until_text(),
     }
     recent = qall("SELECT r.id, u.name, r.status, r.minutes, substr(r.query, 1, 90) q, r.error FROM runs r "
-                  "JOIN users u ON u.id=r.user_id ORDER BY r.submitted DESC LIMIT 30")
+                  "JOIN users u ON u.id=r.user_id ORDER BY r.submitted DESC LIMIT 200")
     warn = "<p style='color:#b00'><b>Warning: over 70% of an ngrok free-plan quota.</b></p>" if (
         use["r"] > 0.7 * NGROK_REQ or use["b"] > 0.7 * NGROK_BYTES) else ""
     links = " | ".join(f'<a href="/admin/export/{t}.csv">{t}.csv</a>' for t in TABLES)
-    table = "".join(f"<tr><td>{html.escape(r['id'])}</td><td>{html.escape(r['name'])}</td><td>{r['status']}</td>"
+    table = "".join(f"<tr><td><a href='/#{html.escape(r['id'])}'>{html.escape(r['id'])}</a></td><td>{html.escape(r['name'])}</td><td>{r['status']}</td>"
                     f"<td>{r['minutes'] or ''}</td><td>{html.escape(r['q'])}</td>"
                     f"<td>{html.escape(r['error'] or '')}</td></tr>" for r in recent)
     return HTMLResponse(f"<div style='font-family:sans-serif;margin:2em'><h2>Hypothesis agent admin</h2>{warn}"
+                        f"<p style='font-size:16px'><a href='/#all'><b>Browse every user's sessions →</b></a> (results, papers, "
+                        f"the generator–critic chat and ratings; read-only)</p>"
                         f"<pre>{html.escape(json.dumps(stats, indent=1, default=str))}</pre><p>Export: {links} | "
                         f"<a href='/admin/export/all.json'>all.json</a> (without run_events)</p>"
                         f"<table border=1 cellpadding=4 style='border-collapse:collapse;font-size:13px'>"

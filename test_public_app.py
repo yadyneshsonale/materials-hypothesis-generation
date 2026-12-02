@@ -32,6 +32,10 @@ def fake_run(query, cutoff, n_papers, max_rounds, emit):  # noqa: ANN001, ANN201
     emit({"type": "papers", "papers": [{"pmcid": "PMC1", "title": "t"}], "retrieval": {"found": 1}})
     emit({"type": "call", "n": 1, "role": "generator", "model": "m", "paper": "PMC1", "seconds": 1, "summary": "s",
           "input": {"q": query}, "output": {"hypotheses": []}, "system": "sys"})
+    emit({"type": "call", "n": 2, "role": "critic", "model": "m", "paper": "PMC1", "seconds": 2, "summary": "s",
+          "input": {}, "system": "sys", "output": {"paper_did": ["x"], "reviews": [
+              {"id": "H1", "sound": {"pass": True, "reason": "ok"}, "testable": {"pass": False, "reason": "no control"},
+               "beyond_paper": {"pass": True, "reason": "ok"}, "fix": "add a control"}]}})
     RELEASE.wait(10)
     review = {"sound": {"pass": True, "reason": "r"}, "testable": {"pass": True, "reason": "r"},
               "beyond_paper": {"pass": True, "reason": "r"}, "fix": "", "accepted": True}
@@ -111,6 +115,29 @@ class PublicAppTests(unittest.TestCase):
             runs = alice.get("/api/runs").json()
             self.assertEqual((runs[0]["final"], runs[0]["rated"]), ("H", True))
             self.assertEqual(bob.get("/api/runs").json(), [])
+            chat = alice.get(f"/api/runs/{rid}/chat", params={"paper": "PMC1"}).json()["messages"]
+            self.assertEqual([m["kind"] for m in chat], ["generator", "critic"])
+            self.assertEqual((chat[1]["reviews"][0]["testable"]["reason"], chat[1]["reviews"][0]["accepted"]),
+                             ("no control", False))
+            self.assertEqual(bob.get(f"/api/runs/{rid}/chat", params={"paper": "PMC1"}).status_code, 404)
+            self.assertEqual(bob.get("/api/runs", params={"all": 1}).status_code, 403)
+            bob.post("/admin", data={"password": "admin-test"})  # bob is now also the admin: read-only access
+            self.assertEqual([r["email"] for r in bob.get("/api/runs", params={"all": 1}).json()], ["alice@x.org"])
+            job = bob.get(f"/api/runs/{rid}").json()
+            self.assertEqual((job["mine"], job["owner"]["email"]), (False, "alice@x.org"))
+            self.assertEqual(len(bob.get(f"/api/runs/{rid}/chat", params={"paper": "PMC1"}).json()["messages"]), 2)
+            self.assertEqual(bob.post(f"/api/runs/{rid}/rating", json=scores).status_code, 403)
+
+    def test_admin_without_an_account_can_open_the_viewer(self) -> None:
+        with TestClient(PA.app) as client:
+            self.assertEqual(client.get("/", follow_redirects=False).status_code, 303)
+            client.post("/admin", data={"password": "wrong"})
+            self.assertEqual(client.get("/api/me").status_code, 401)
+            client.post("/admin", data={"password": "admin-test"})
+            self.assertEqual(client.get("/", follow_redirects=False).status_code, 200)
+            me = client.get("/api/me").json()
+            self.assertEqual((me["admin"], me["readonly"]), (True, True))
+            self.assertEqual(client.post("/api/runs", json={"query": QUESTION}).status_code, 401)
 
 
 if __name__ == "__main__":
