@@ -438,8 +438,10 @@ def me(request: Request) -> dict[str, Any]:
     row = q1("SELECT name, email, welcomed FROM users WHERE id=?", uid) if uid else None
     who = {"name": row["name"], "email": row["email"], "welcomed": bool(row["welcomed"])} if row else \
         {"name": "Admin", "email": "", "welcomed": True}
-    return {**who, "admin": admin, "readonly": row is None, "until": until_text(), "limits": LIMITS, "samples": SAMPLES, "rating": RATING, "parallel": MAX_PARALLEL,
-            "models": {"agents": LA.PROD_MAIN, "fallback": LA.PROD_FALLBACK, "screen": LA.PROD_SCREEN}}
+    return {**who, "admin": admin, "readonly": row is None, "until": until_text(), "limits": LIMITS, "samples": SAMPLES,
+            "rating": RATING, "parallel": MAX_PARALLEL,
+            "models": {"agents": LA.PROD_MAIN, "critic": LA.PROD_CRITIC, "fallback": LA.PROD_FALLBACK,
+                       "screen": LA.PROD_SCREEN}}
 
 
 @app.post("/api/welcome")

@@ -70,8 +70,9 @@
         <span class="seg"><button data-view="chat" class="on">Generator ↔ critic chat</button><button data-view="raw">All model calls</button></span>
         <label id="cPaperBox">Paper<select id="cPaper"></select></label>
         <label class="rawOnly" hidden>Agent<select id="fRole"><option value="">all</option><option>search_planner</option>
-          <option>screener</option><option>generator</option><option>generator_revise</option><option>critic</option>
-          <option>narrow</option></select></label>
+          <option>screener</option><option>existing_solutions</option><option>generator</option><option>generator_revise</option>
+          <option>critic</option><option>synthesizer</option><option>critic_synth</option><option>narrow</option>
+          <option>novelty_query</option><option>novelty_verify</option><option>final_enricher</option></select></label>
         <label class="rawOnly" hidden>Paper<select id="fPaper"><option value="">all</option></select></label>
       </div>
       <p class="muted small chatOnly">For each paper, the generator (left) proposes 3 hypotheses; the critic (right), who never sees
@@ -108,13 +109,17 @@
       <li><b>Search the literature.</b> <span class="m-agents"></span> plans a search; Europe PMC finds open-access
         research articles with full text (no reviews or preprints); <span class="m-screen"></span> grades their titles
         and abstracts for relevance; the most relevant papers (at most one per first author) are read in full.</li>
-      <li><b>Generate and critique, per paper (in parallel).</b> For each paper, a generator writes 3 hypotheses that
-        build on that paper, with background from materials-science teaching texts (DoITPoMS, MIT OCW, LibreTexts,
-        Wikipedia) and knowledge-graph statistics (MatKG). A critic, who never sees your question, checks each for
-        being sound, testable and going beyond the paper. The generator revises until a hypothesis passes all three
-        checks, or the round limit is reached (the paper is then dropped).</li>
-      <li><b>Tournament.</b> The accepted hypotheses compete in pairs on your question, judged in both orders. The
-        winner is the final hypothesis; ranks 2 and 3 are also shown.</li>
+      <li><b>Existing solutions first.</b> Before generating anything new, the system summarizes what the retrieved
+        papers have already tried and whether they already solve the question.</li>
+      <li><b>Iterative generate &amp; critique, per paper + cross-paper synthesis.</b> For each paper, <span class="m-agents"></span>
+        writes 3 hypotheses and an independent non-GPT critic (<span class="m-critic"></span>), which never sees your question,
+        checks them for soundness, testability and novelty beyond the paper. The generator revises iteratively until a
+        hypothesis passes. Next, a cross-paper synthesizer combines complementary mechanisms across 2–3 papers, and all
+        accepted hypotheses compete in a pairwise tournament.</li>
+      <li><b>Novelty check &amp; final research plan.</b> The top 3 candidates are checked against Europe PMC and
+        OpenAlex abstracts; any already-reported solution is demoted to existing solutions. For the winning novel
+        hypothesis only, a final synthesis produces a multi-paper scientific basis, experimental approach, validity
+        protocol &amp; common pitfalls, and literature-anchored uncertainty.</li>
     </ol>
     <p>All agents run on <span class="m-agents"></span> (the critic and the tournament judge with high reasoning
       effort). A fast run (6 papers, 5 rounds) takes about 10–20 minutes; you can follow the agents live, and leave and

@@ -41,6 +41,7 @@ from typing import Any, Callable  # noqa: E402
 import focused_search as FS  # noqa: E402
 import hypo_loop as H  # noqa: E402
 import llm_client as lc  # noqa: E402
+import m2_pipeline as M2  # noqa: E402
 import perpaper_loop as P  # noqa: E402
 import websearch as ws  # noqa: E402
 
@@ -51,9 +52,10 @@ DEFAULT_AGENT = "gpt-5-mini"
 _REMAP = {"o3mini": "live", "o3mini_high": "live_high"}
 # Production: the most parallel strong model of a burst probe (2026-11-21: 72/72 calls OK with up to 24 at once on
 # each of gcr/shared and redmond/interactive, about 24 s each; gpt-6.1-sol was refused on redmond and took 68 s).
-PROD_MAIN, PROD_FALLBACK, PROD_SCREEN = "gpt-6.1-terra_2026-10-26", "gpt-6.1-sol_2026-09-29", "gpt-5.4-mini_2026-03-17"
+PROD_MAIN, PROD_FALLBACK, PROD_SCREEN = M2.PROD_MAIN, M2.PROD_FALLBACK, M2.SCREEN_DEPLOY
+PROD_CRITIC = M2.CRITIC_DEPLOY
 _PROD_REMAP = {**_REMAP, FS.SCREEN_MODEL: "screen"}
-_FALLBACK = {"live": "live_fb", "live_high": "live_high_fb", "screen": "4o"}
+_FALLBACK = {"live": "live_fb", "live_high": "live_high_fb", "screen": "4o", "critic_ds": "critic_fb"}
 _CUTOFF_TEXT = (  # production prompts: the method's cutoff sentences, without the cutoff
     (" Use only knowledge from before the knowledge cutoff; never claim knowledge of later work.", ""),
     ("a research question with a knowledge cutoff, ONE earlier paper", "a research question, ONE published paper"),
@@ -71,14 +73,9 @@ def use_agent_model(name: str) -> None:
 
 
 def use_production_models() -> None:
-    """Production keys: terra for the agents (the critic and tournament at high effort, as in the method), sol as
-    their fallback, gpt-5.4-mini at low effort for the screen."""
-    base = {"token_field": "max_completion_tokens", "temperature": None, "max_out": 20000}
-    H.MODELS["live"] = {**base, "deployment": PROD_MAIN}
-    H.MODELS["live_high"] = {**base, "deployment": PROD_MAIN, "max_out": 40000, "reasoning_effort": "high"}
-    H.MODELS["live_fb"] = {**base, "deployment": PROD_FALLBACK}
-    H.MODELS["live_high_fb"] = {**H.MODELS["live_fb"], "max_out": 40000, "reasoning_effort": "high"}
-    H.MODELS["screen"] = {**base, "deployment": PROD_SCREEN, "max_out": 8000, "reasoning_effort": "low"}
+    """Production keys: terra for agents, sol as fallback, DeepSeek-V4-Pro for critic (grok fallback),
+    gpt-5.4-mini for screen."""
+    M2.register_m2_models()
 
 
 def decutoff(system: str) -> str:
@@ -207,7 +204,7 @@ def summarise(role: str, payload: dict[str, Any], raw: Any) -> str:
         hyps = raw.get("hypotheses") or []
         return f"{len(hyps)} hypotheses: " + " | ".join(str(x.get("intervention", ""))[:90] for x in hyps
                                                          if isinstance(x, dict))
-    if role == "critic":
+    if role == "critic" or role == "critic_synth":
         out = []
         for r in raw.get("reviews") or []:
             if isinstance(r, dict):
@@ -217,6 +214,17 @@ def summarise(role: str, payload: dict[str, Any], raw: Any) -> str:
         return "sound·testable·beyond: " + ", ".join(out)
     if role == "narrow":
         return f"winner {raw.get('winner', '?')}: {str(raw.get('reason', ''))[:160]}"
+    if role == "existing_solutions":
+        return f"already_solved={bool(raw.get('already_solved'))}, {len(raw.get('known_solutions') or [])} known solutions"
+    if role.startswith("synthesizer"):
+        hyps = raw.get("hypotheses") or []
+        return f"{len(hyps)} cross-paper hypotheses"
+    if role == "novelty_query":
+        return "queries: " + " | ".join(str(q) for q in (raw.get("queries") or [])[:3])
+    if role == "novelty_verify":
+        return f"{raw.get('status', '?')}: {str(raw.get('summary', ''))[:150]}"
+    if role == "final_enricher":
+        return f"multi-paper basis ({len(raw.get('papers_cited') or [])} papers cited)"
     return ""
 
 
@@ -351,28 +359,37 @@ def run(query: str, cutoff: str | None, n_papers: int, max_rounds: int, emit: Em
         raise ValueError("no relevant open-access paper was found; try a broader question" if production else
                          "no relevant open-access paper was found before the cutoff; try a broader question or a "
                          "later cutoff")
-    emit({"type": "stage", "stage": "loops", "text": f"generate → critique → revise, {len(papers)} papers in parallel"})
-    final = P.m_perpaper(h, len(papers), max_rounds, papers=papers)
+    if production:
+        final, m2_report = M2.run_m2(h, papers, max_rounds=max_rounds, flt=None, cutoff=None, emit=emit)
+    else:
+        emit({"type": "stage", "stage": "loops", "text": f"generate → critique → revise, {len(papers)} papers in parallel"})
+        final = P.m_perpaper(h, len(papers), max_rounds, papers=papers)
+        m2_report = None
     pool = {c["label"]: c for c in h.notes.get("pool", [])}
     ranked = h.notes.get("ranking", [])
     swiss = h.notes.get("tournament", {}).get("swiss_points") or []
     rest = sorted((i for i, c in enumerate(h.notes.get("pool", [])) if c["label"] not in ranked),
                   key=lambda i: -(swiss[i] if i < len(swiss) else 0))
     order = ranked + [h.notes["pool"][i]["label"] for i in rest]
+    ranked_list = [pool[label] for label in order if label in pool]
+    if production and h.notes.get("top3"):
+        top0 = h.notes["top3"][0]
+        ranked_list = [top0] + [c for c in ranked_list if c["label"] != top0["label"]]
     return {"query": query, "cutoff": None if production else cutoff, "production": production,
             "agent_model": H.MODELS["live"]["deployment"],
             "models": {"agents": H.MODELS["live"]["deployment"],
+                       "critic": M2.CRITIC_DEPLOY if production else H.MODELS["live_high"]["deployment"],
                        "screen": H.MODELS["screen" if production else FS.SCREEN_MODEL]["deployment"]},
-            "final": final, "top3": h.notes.get("top3", []),
-            "ranked": [pool[label] for label in order if label in pool],
+            "final": final, "m2_report": m2_report, "top3": h.notes.get("top3", []),
+            "ranked": ranked_list,
             "papers": [_paper_card(p) for p in papers], "retrieval": retrieval,
             "per_paper": h.notes.get("papers", []), "tournament": h.notes.get("tournament", {}),
             "matches": h.notes.get("matches", []), "summary": h.notes.get("summary", {}),
             "calls": h.calls, "tokens": dict(h.tokens), "minutes": round((time.time() - started) / 60, 1),
             "cited_evidence": [{"record_id": c, "text": h.seen[c].text[:1500],
                                 "source": (h.seen[c].structured or {}).get("title", "")}
-                               for c in final.get("supporting_evidence_ids", []) + final.get(
-                                   "conflicting_evidence_ids", []) if c in h.seen]}
+                               for c in dict.fromkeys(final.get("supporting_evidence_ids", []) + final.get(
+                                   "conflicting_evidence_ids", [])) if c in h.seen]}
 
 
 def clean_title(title: Any) -> str:

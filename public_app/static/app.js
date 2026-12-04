@@ -27,6 +27,7 @@ async function init() {
   $("who").textContent = ME.name;
   $("until").textContent = ME.until ? `open until ${ME.until}` : "";
   document.querySelectorAll(".m-agents").forEach(e => e.textContent = ME.models.agents);
+  document.querySelectorAll(".m-critic").forEach(e => e.textContent = ME.models.critic || ME.models.agents);
   document.querySelectorAll(".m-screen").forEach(e => e.textContent = ME.models.screen);
   const chips = ME.samples.map(s => `<span class="chip" title="${esc(s)}">${esc(s)}</span>`).join("");
   $("samples").innerHTML = chips; $("helpSamples").innerHTML = chips;
@@ -315,13 +316,79 @@ async function loadDetail(seq) {
 }
 
 // ------------------------------------------------------------------ result and rating
-function hypBlock(h) {
+function hypBlock(h, compact = false) {
   const f = h.fields || h, fe = f.falsification_experiment || {};
-  return `<dl class="hyp">${FIELDS.filter(([k]) => f[k]).map(([k, l]) => `<dt>${l}</dt><dd>${esc(f[k])}</dd>`).join("")}
-    ${fe.design ? `<dt>Falsification test</dt><dd>${esc(fe.design)}<br><b>Measurements:</b> ${esc((fe.measurements || []).join("; "))}
+  const fields = compact ? FIELDS.filter(([k]) => !["predicted_outcome", "uncertainty"].includes(k)) : FIELDS;
+  return `<dl class="hyp">${fields.filter(([k]) => f[k]).map(([k, l]) => `<dt>${l}</dt><dd>${esc(f[k])}</dd>`).join("")}
+    ${!compact && fe.design ? `<dt>Falsification test</dt><dd>${esc(fe.design)}<br><b>Measurements:</b> ${esc((fe.measurements || []).join("; "))}
       <br><b>Falsified if:</b> ${esc(fe.falsification_rule)}</dd>` : ""}
     ${h.builds_on ? `<dt>Builds on</dt><dd>${esc(h.builds_on)}</dd>` : ""}
     ${h.what_is_new ? `<dt>What is new</dt><dd>${esc(h.what_is_new)}</dd>` : ""}</dl>`;
+}
+
+function renderM2Report(r, top, src) {
+  const m2 = r.m2_report, ex = m2.existing_solutions || {}, nv = m2.novelty || {};
+  const ea = m2.experimental_approach || {}, vp = m2.validity_protocol || {}, qu = m2.quantified_uncertainty || {};
+  const f = top.fields || r.final || {};
+  const originTag = m2.winner_origin === "multi_paper"
+    ? `<span class="tag ok">Cross-paper synthesis (${(m2.winner_source_papers || []).map(p => "P" + (papersById[p] ?? "?")).join(" + ")})</span>`
+    : `<span class="tag">Seeded from ${src(top.paper)}</span>`;
+  const nvClass = nv.status === "novel" ? "ok" : nv.status === "already_reported" ? "bad" : "";
+  const nvLabel = {novel: "Novel (not found in checked literature)", partially_reported: "Partially reported (related precedent exists)",
+                   already_reported: "Warning: already reported in literature"}[nv.status] || nv.status || "Checked";
+  const s = r.summary || {};
+  const totalRounds = (s.rounds || []).reduce((a, b) => a + b, 0);
+  const processLine = `<div class="m2-process"><b>How this was generated (iterative):</b> ${s.papers || 0} papers read →
+    ${totalRounds} generate–critique–revise rounds (${esc(r.models?.critic || "non-GPT")} critic) →
+    ${s.accepted || 0} single-paper + ${s.multi_paper_accepted || 0} cross-paper accepted →
+    pairwise tournament (${(r.matches || []).length} matches) → Europe PMC &amp; OpenAlex novelty check →
+    multi-paper synthesis.</div>`;
+
+  const sec0 = `<div class="m2-sec"><h3>0. Existing solutions in the retrieved literature
+      <span class="tag ${ex.already_solved ? "ok" : ""}">${ex.already_solved ? "Already solved in retrieved papers" : "Open / partial solutions"}</span></h3>
+      ${ex.summary ? `<p>${esc(ex.summary)}</p>` : ""}
+      ${(ex.known_solutions || []).length ? `<ul>${ex.known_solutions.map(k => `<li><b>${esc(k.paper || k.pmcid || "Paper")}:</b>
+        ${esc(k.solution)} — <i>Outcome:</i> ${esc(k.outcome)}${k.limitations ? ` <span class="muted">(Limitations: ${esc(k.limitations)})</span>` : ""}</li>`).join("")}</ul>`
+        : '<p class="muted">No direct existing solution was reported in the retrieved papers.</p>'}
+      ${(m2.demoted_as_existing || []).length ? `<p class="muted small">Note: ${m2.demoted_as_existing.length} higher-ranked candidate(s)
+        were moved here because the novelty check found them already reported.</p>` : ""}</div>`;
+
+  const coreFields = [["hypothesis", "Proposal"], ["material_initial_state", "Starting material"], ["intervention", "Intervention"],
+    ["conditions", "Conditions"], ["structural_mediator", "Structural mediator"], ["baseline", "Baseline"], ["boundary", "Boundary"]];
+  const sec1 = `<div class="m2-sec rank"><h3>1. Proposed solution (rank 1) ${originTag}
+      <span class="muted" style="font-weight:normal">· accepted in round ${esc(top.round)} · ${esc(points(r, top, 0))}</span></h3>
+      <dl class="hyp">${coreFields.filter(([k]) => f[k]).map(([k, l]) => `<dt>${l}</dt><dd>${esc(f[k])}</dd>`).join("")}
+      ${m2.concrete_prediction ? `<dt>Expected outcome</dt><dd>${esc(m2.concrete_prediction)}</dd>` : ""}</dl></div>`;
+
+  const sec2 = `<div class="m2-sec"><h3>2. Multi-paper scientific basis
+      ${(m2.papers_cited || []).length ? `<span class="tag">${m2.papers_cited.length} papers synthesized (${esc(m2.papers_cited.join(", "))})</span>` : ""}</h3>
+      <p style="white-space:pre-line">${esc(m2.scientific_basis || f.mechanism || "")}</p>
+      ${(r.cited_evidence || []).length ? `<details><summary>Cited evidence passages (${r.cited_evidence.length})</summary>
+        ${r.cited_evidence.map(c => `<p><b>${esc(c.source || c.record_id)}</b> <span class="muted">${esc(c.record_id)}</span><br>${esc(c.text)}</p>`).join("")}</details>` : ""}</div>`;
+
+  const sec3 = `<div class="m2-sec"><h3>3. Experimental approach <span class="muted small" style="font-weight:normal">(for the final hypothesis)</span></h3>
+      ${ea.overview ? `<p>${esc(ea.overview)}</p>` : ""}
+      ${(ea.steps || []).length ? `<ol>${ea.steps.map(st => `<li><b>${esc(st.step)}:</b> ${esc(st.details)}
+        ${(st.measurements || []).length ? `<br><span class="muted small">Measurements: ${esc(st.measurements.join("; "))}</span>` : ""}</li>`).join("")}</ol>` : ""}</div>`;
+
+  const sec4 = `<div class="m2-sec"><h3>4. Validity protocol &amp; common pitfalls to avoid</h3>
+      ${(vp.strict_rules || []).length ? `<b>Strict validity rules:</b><ul>${vp.strict_rules.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+      ${(vp.common_pitfalls || []).length ? `<b>Common flaws &amp; how to avoid them:</b><ul>${vp.common_pitfalls.map(p =>
+        `<li><b>${esc(p.pitfall)}:</b> ${esc(p.how_to_avoid)}</li>`).join("")}</ul>` : ""}</div>`;
+
+  const sec5 = `<div class="m2-sec"><h3>5. Expected uncertainty <span class="muted small" style="font-weight:normal">(literature-anchored)</span></h3>
+      ${(qu.anchored_estimates || []).length ? `<table><tr><th>Quantity</th><th>Expected range</th><th>Literature basis</th></tr>
+        ${qu.anchored_estimates.map(e => `<tr><td>${esc(e.quantity)}</td><td>${esc(e.expected_range)}</td><td>${esc(e.basis)}</td></tr>`).join("")}</table>` : ""}
+      ${(qu.unquantifiable_unknowns || []).length ? `<p style="margin-top:8px"><b>Unquantifiable without pilot data:</b></p>
+        <ul>${qu.unquantifiable_unknowns.map(u => `<li>${esc(u)}</li>`).join("")}</ul>` : ""}</div>`;
+
+  const sec6 = `<div class="m2-sec"><h3>6. Novelty verification <span class="tag ${nvClass}">${esc(nvLabel)}</span></h3>
+      ${nv.summary ? `<p>${esc(nv.summary)}</p>` : ""}
+      <p class="muted small">Checked ${nv.papers_checked || 0} papers · Queries: ${esc((nv.queries || []).join(" | "))}. ${esc(nv.scope_note || "")}</p>
+      ${(nv.closest_prior_work || []).length ? `<details><summary>Closest prior work (${nv.closest_prior_work.length})</summary>
+        <ul>${nv.closest_prior_work.map(w => `<li><b>${esc(w.title)}</b> (${esc(w.year || "")}, <code>${esc(w.id || "")}</code>) — ${esc(w.relation)}</li>`).join("")}</ul></details>` : ""}</div>`;
+
+  return processLine + sec0 + sec1 + sec2 + sec3 + sec4 + sec5 + sec6;
 }
 
 function points(r, h, i) {
@@ -352,22 +419,26 @@ function renderFinal(job) {
   const rejected = drafts.filter(d => !d.accepted);
   const others = r.ranked.slice(1);
   const top = r.ranked[0];
-  $("final").innerHTML = `<p class="muted">${esc(r.models?.agents || r.agent_model || "")} · ${r.calls} model calls${tokens} ·
-      ${r.minutes} min · ${s.accepted} accepted hypotheses from ${s.papers_with_accepted} of ${s.papers} papers → tournament
-      (${(r.matches || []).length} matches)${r.tournament?.rank1_tied ? " · rank 1 tied with rank 2" : ""}</p>
-    <div class="rank"><h3>Final hypothesis (rank 1) <span class="muted" style="font-weight:normal">· from ${src(top.paper)} ·
+  const isM2 = Boolean(r.m2_report);
+  const mainHtml = isM2 ? renderM2Report(r, top, src) : `<div class="rank"><h3>Final hypothesis (rank 1)
+      <span class="muted" style="font-weight:normal">· from ${src(top.paper)} ·
       accepted in round ${esc(top.round)} · ${esc(points(r, top, 0))}</span></h3>${hypBlock(top)}</div>` +
     ((r.cited_evidence || []).length ? `<details><summary>Evidence cited by the final hypothesis (${r.cited_evidence.length})</summary>
       ${r.cited_evidence.map(c => `<p><b>${esc(c.source || c.record_id)}</b> <span class="muted">${esc(c.record_id)}</span><br>
-      ${esc(c.text)}</p>`).join("")}</details>` : "") +
+      ${esc(c.text)}</p>`).join("")}</details>` : "");
+  $("final").innerHTML = `<p class="muted">${esc(r.models?.agents || r.agent_model || "")}${r.models?.critic ? " · critic: " + esc(r.models.critic) : ""} ·
+      ${r.calls} model calls${tokens} · ${r.minutes} min · ${s.accepted} accepted hypotheses from ${s.papers_with_accepted} of ${s.papers} papers → tournament
+      (${(r.matches || []).length} matches)${r.tournament?.rank1_tied ? " · rank 1 tied with rank 2" : ""}</p>` +
+    mainHtml +
     `<h3 style="font-size:15px;margin:16px 0 6px">Other accepted hypotheses (${others.length + merged.length})
        ${others.length + merged.length ? '<button class="small" id="expandAcc">expand all</button>' : ""}</h3>` +
-    (others.length + merged.length ? others.map((h, i) => `<div class="rank"><details class="acc"><summary><b>Rank ${i + 2}</b> ·
+    (others.length + merged.length ? others.map((h, i) => `<div class="rank"><details class="acc"><summary><b>Rank ${i + 2}</b>
+        ${h.origin === "multi_paper" ? '<span class="tag ok">cross-paper</span>' : ""} ·
         ${esc(h.fields.hypothesis)} <span class="muted">· ${src(h.paper)} · accepted in round ${esc(h.round)} ·
-        ${esc(points(r, h, i + 1))}</span></summary>${hypBlock(h)}</details></div>`).join("") +
+        ${esc(points(r, h, i + 1))}</span></summary>${hypBlock(h, isM2)}</details></div>`).join("") +
       merged.map(d => `<div class="rank" style="border-left-color:#999"><details class="acc"><summary><b>Not in the tournament</b>
         (a near-duplicate of a hypothesis above) · ${esc(d.fields.hypothesis)} <span class="muted">· ${src(d.paper)} ·
-        accepted in round ${esc(d.round)}</span></summary>${hypBlock(d)}</details></div>`).join("")
+        accepted in round ${esc(d.round)}</span></summary>${hypBlock(d, isM2)}</details></div>`).join("")
       : `<p class="muted">The critic accepted no other hypothesis: ${s.papers - s.papers_with_accepted} of ${s.papers} papers
          were dropped after their round limit.</p>`) +
     (rejected.length ? `<label class="toggle" style="margin-top:12px"><input type="checkbox" id="showRejected">
