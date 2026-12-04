@@ -536,11 +536,15 @@ def chat(request: Request, rid: str, paper: str) -> dict[str, Any]:
                     "json_extract(data, '$.role') IN ('synthesizer','synthesizer_revise','critic_synth') "
                     "ORDER BY seq", rid)
     else:
-        rows = qall("SELECT seq, data FROM run_events WHERE run_id=? AND type='call' AND "
-                    "json_extract(data, '$.paper')=? ORDER BY seq", rid, paper)
+        rows = qall("SELECT seq, type, data FROM run_events WHERE run_id=? AND type IN ('call','critique_retrieval') "
+                    "AND json_extract(data, '$.paper')=? ORDER BY seq", rid, paper)
     messages = []
     for row in rows:
         event = json.loads(row["data"])
+        if event.get("type") == "critique_retrieval":
+            messages.append({"seq": row["seq"], "kind": "retrieval", "round": event.get("round"),
+                             "added": event.get("added") or []})
+            continue
         role = str(event.get("role", ""))
         out = event.get("output") if isinstance(event.get("output"), dict) else {}
         base = {"seq": row["seq"], "role": role, "model": event.get("model"), "seconds": event.get("seconds"),

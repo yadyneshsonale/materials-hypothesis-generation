@@ -29,14 +29,15 @@ Emit = Callable[[dict[str, Any]], None]
 
 PROD_MAIN = "gpt-6.1-terra_2026-10-26"
 PROD_FALLBACK = "gpt-6.1-sol_2026-09-29"
-CRITIC_DEPLOY = "DeepSeek-V4-Pro_2026-04-23"
-CRITIC_FALLBACK = "grok-4-20-reasoning_1"
+CRITIC_DEPLOY = "grok-4-20-reasoning_1"
+CRITIC_FALLBACK = "DeepSeek-V4-Pro_2026-04-23"
 SCREEN_DEPLOY = "gpt-5.4-mini_2026-03-17"
 
 
 def register_m2_models() -> None:
-    """Register M2 deployments on H.MODELS: gpt-6.1-terra for generation/synthesis/tournament, DeepSeek-V4-Pro
-    (non-GPT family) for critique & novelty verification, gpt-5.4-mini for screening."""
+    """Register M2 deployments on H.MODELS: gpt-6.1-terra for generation/synthesis/tournament, grok-4-20-reasoning_1
+    (non-GPT reasoning model, independent of both GPT and DeepSeek) for critique & novelty verification with
+    DeepSeek-V4-Pro fallback, gpt-5.4-mini for screening."""
     base = {"token_field": "max_completion_tokens", "temperature": None, "max_out": 20000}
     H.MODELS["live"] = {**base, "deployment": PROD_MAIN}
     H.MODELS["live_high"] = {**base, "deployment": PROD_MAIN, "max_out": 40000, "reasoning_effort": "high"}
@@ -69,23 +70,25 @@ EXISTING_SYSTEM = (
 CRITIC_SYSTEM_M2 = (
     "You are a demanding senior materials scientist reviewing research hypotheses derived from one or more papers. "
     "You receive the source paper(s) (passages with record IDs), background knowledge (teaching-text passages and "
-    "knowledge-graph statistics, with record IDs) and the hypotheses. Your job is to catch real scientific, "
-    "experimental, or novelty flaws — not to reject plausible testable predictions just because the paper did not "
-    "already measure the exact target.\n\n"
-    "First, list what the paper(s) already did, reported, and proposed as future work.\n"
+    "knowledge-graph statistics, with record IDs) and the hypotheses. Most first drafts have at least one real flaw; "
+    "your job is to find it, not to approve.\n\n"
+    "First, list what the paper(s) already did (materials, interventions, conditions), what it reported (main results "
+    "and mechanisms), and what it proposes as future work.\n"
     "Then judge each hypothesis on three criteria, independently:\n"
     "1. \"sound\": fails if it contradicts the paper's data or established materials science; if the mechanism is "
     "generic (would read the same for almost any alloy) rather than specific to this material system and regime; "
-    "or if the predicted direction does not follow from the mechanism. Do NOT fail \"sound\" merely because the "
-    "exact target value or new composition has not yet been measured in the source paper, as long as the physical "
-    "mechanism is grounded and the target is framed as a testable prediction.\n"
-    "2. \"testable\": fails if the proposed intervention or conditions are too vague to execute, if there is no "
-    "meaningful baseline/control, or if the test cannot distinguish the proposed mechanism from obvious confounders.\n"
-    "3. \"beyond_paper\": fails if the hypothesis matches anything the source paper(s) already did, reported, or "
-    "proposed as future work; if it only tweaks a parameter without a new mechanistic reason; or if it is a generic "
-    "textbook remedy with no grounding in the paper(s).\n"
-    "For every criterion give pass true or false and a one-sentence reason. When a criterion fails, quote the "
-    "relevant passage if there is one and give one concrete fix.\n"
+    "if the predicted direction does not follow from the mechanism; or if a key physical assumption is unsupported. "
+    "Do NOT fail \"sound\" merely because the exact target value or new composition has not yet been measured in the "
+    "source paper, as long as the physical mechanism is grounded and the target is framed as a testable prediction.\n"
+    "2. \"testable\": fails if the proposed intervention or conditions are too vague to execute, if the experiment "
+    "lacks a matched control or baseline, if it cannot separate the proposed mechanism from obvious confounders "
+    "(such as grain size, texture, interstitial contamination, or phase-path mismatch), or if the decision criterion "
+    "has no explicit threshold or comparison.\n"
+    "3. \"beyond_paper\": fails if the hypothesis matches anything on your list of what the source paper(s) already "
+    "did, reported, or proposed as future work; if it only tweaks a parameter without a new mechanistic reason; or "
+    "if it is a standard textbook remedy with no specific reason drawn from the paper(s).\n"
+    "Pass a criterion only when you can state concretely why it holds. When a criterion fails, quote the relevant "
+    "passage if there is one and give one concrete fix.\n"
     'Return JSON {"paper_did": [str], "paper_reported": [str], "paper_proposed": [str], "reviews": '
     '[{"id": "H1", "sound": {"pass": bool, "reason": str}, "testable": {"pass": bool, "reason": str}, '
     '"beyond_paper": {"pass": bool, "reason": str}, "evidence_quote": str, "fix": str}]}.'
@@ -219,37 +222,99 @@ def existing_solutions(h: H.Harness, papers: list[dict[str, Any]], emit: Emit | 
     }
 
 
-# ---------------------------------------------------------------- Stage 1: per-paper with non-GPT critic
+# ---------------------------------------------------------------- Stage 1: per-paper with non-GPT reasoning critic
 
-def per_paper_m2(h: H.Harness, paper: dict[str, Any], max_rounds: int) -> dict[str, Any]:
-    """perpaper_loop.per_paper, using the DeepSeek-V4-Pro critic and refined soundness rule."""
+CRITIQUE_MAX_PER_ROUND = 2
+CRITIQUE_MAX_TOTAL = 4
+
+
+def _dedupe_records(records: list[RetrievalRecord], seen_sigs: set[str] | None = None) -> list[RetrievalRecord]:
+    """Remove near-duplicate passages (e.g. DoITPoMS printall vs single page) using normalized prefix."""
+    sigs = set(seen_sigs or ())
+    out = []
+    for r in records:
+        sig = re.sub(r"\W+", " ", r.text.lower()).strip()[:140]
+        if sig and sig in sigs:
+            continue
+        if sig:
+            sigs.add(sig)
+        out.append(r)
+    return out
+
+
+def _critique_retrieve(h: H.Harness, paper_pmcid: str, reviews: list[dict[str, Any]],
+                       other_pool: list[RetrievalRecord], allowed: set[str],
+                       seen_sigs: set[str]) -> list[RetrievalRecord]:
+    """Bounded in-memory retrieval triggered ONLY when at least one hypothesis fails 'sound'.
+    Searches (a) passages from the OTHER N-1 already-retrieved papers and (b) deduped teaching texts
+    using the critic's failed 'sound' reasons + fixes. Returns at most 2 new passages."""
+    sound_fails = [r for r in reviews if not (r.get("sound") or {}).get("pass")]
+    if not sound_fails:
+        return []
+    qtext = " ".join(f"{(r.get('sound') or {}).get('reason', '')} {r.get('fix', '')}" for r in sound_fails).strip()
+    terms = list(dict.fromkeys(P.S2.clean_terms(qtext)))
+    if not terms:
+        return []
+
+    added: list[RetrievalRecord] = []
+    # (a) Best 1 passage from the OTHER N-1 already-retrieved papers
+    candidates = [r for r in other_pool if r.paper_id != paper_pmcid and r.record_id not in allowed]
+    if candidates:
+        docs = {r.record_id: P.S2.clean_terms(r.text) for r in candidates}
+        scores = P.S2.bm25_scores(terms, docs)
+        best = sorted((r for r in candidates if scores.get(r.record_id, 0.0) > 0),
+                      key=lambda r: (-scores[r.record_id], r.record_id))
+        for r in _dedupe_records(best, seen_sigs):
+            added.append(r)
+            seen_sigs.add(re.sub(r"\W+", " ", r.text.lower()).strip()[:140])
+            break
+
+    # (b) Best 1 deduped teaching-text passage not already in allowed
+    txt_hits = [r for r in P.text_records(qtext, {"title": ""}, h.cutoff, n=8) if r.record_id not in allowed]
+    for r in _dedupe_records(txt_hits, seen_sigs):
+        added.append(r)
+        seen_sigs.add(re.sub(r"\W+", " ", r.text.lower()).strip()[:140])
+        break
+
+    return added[:CRITIQUE_MAX_PER_ROUND]
+
+
+def per_paper_m2(h: H.Harness, paper: dict[str, Any], max_rounds: int,
+                 other_pool: list[RetrievalRecord] | None = None,
+                 emit: Emit | None = None) -> dict[str, Any]:
+    """perpaper_loop.per_paper with non-GPT reasoning critic (grok-4-20-reasoning_1) and bounded
+    critique-guided retrieval on 'sound' failures (other retrieved papers + deduped teaching texts)."""
     text = P.paper_text(paper)
-    background = P.text_records(h.query, paper, h.cutoff) + P.kg_records(h, paper)
+    texts = _dedupe_records(P.text_records(h.query, paper, h.cutoff))
+    background = texts + P.kg_records(h, paper)
     records = text + background
     with P._seen_lock(h):
         for r in records:
             h.seen[r.record_id] = r
     allowed = {r.record_id for r in records}
-    paper_items, bg_items = [P.item(r) for r in text], [P.item(r) for r in background]
+    seen_sigs = {re.sub(r"\W+", " ", r.text.lower()).strip()[:140] for r in records}
+    paper_items, base_bg = [P.item(r) for r in text], [P.item(r) for r in background]
+    critique_bg: list[dict[str, Any]] = []
     log: dict[str, Any] = {
         "paper": paper["pmcid"], "title": _clean_title(paper.get("title"))[:200],
         "grade": paper.get("grade"), "paper_chars": sum(len(r.text) for r in text),
         "background": {"texts": sum(1 for r in background if r.paper_id.startswith("TXT")),
                        "kg_facts": sum(1 for r in background if r.paper_id == "KG")},
-        "rounds": [], "accepted": [],
+        "rounds": [], "accepted": [], "critique_retrieved": 0,
     }
     full = getattr(h, "full_log", False)
     if full:
         log["background_items"] = [{"record_id": b["record_id"], "source": b["source"], "section": b["section"],
-                                    "text": b["text"][:400]} for b in bg_items]
-    hyps = P.generate(h, paper_items, bg_items, allowed)
+                                    "text": b["text"][:400]} for b in base_bg]
+    hyps = P.generate(h, paper_items, base_bg, allowed)
     for round_no in range(1, max_rounds + 1):
         if not hyps:
             log["rounds"].append({"round": round_no, "error": "no valid hypotheses"})
             break
+        cur_bg = base_bg + critique_bg
         summary: dict[str, Any] = {}
         raw = _ask_critic(h, "critic", CRITIC_SYSTEM_M2,
-                          {"paper": paper_items, "background": bg_items, "hypotheses": P.shown(hyps)})
+                          {"paper": paper_items, "background": cur_bg, "hypotheses": P.shown(hyps)})
         if full and isinstance(raw, dict):
             for key in ("paper_did", "paper_reported", "paper_proposed"):
                 summary[key] = [str(x)[:400] for x in (raw.get(key) or []) if isinstance(raw.get(key), list)][:12]
@@ -265,7 +330,20 @@ def per_paper_m2(h: H.Harness, paper: dict[str, Any], max_rounds: int) -> dict[s
             log["accepted"] = accepted
             break
         if round_no < max_rounds:
-            hyps = P.generate(h, paper_items, bg_items, allowed, previous=hyps, critique=reviews)
+            new_recs = _critique_retrieve(h, paper["pmcid"], reviews, other_pool or [], allowed, seen_sigs)
+            if new_recs:
+                with P._seen_lock(h):
+                    for r in new_recs:
+                        h.seen[r.record_id] = r
+                        allowed.add(r.record_id)
+                for r in new_recs:
+                    critique_bg.append({**P.item(r), "section": f"critique_evidence: {P.item(r)['section']}"})
+                critique_bg = critique_bg[-CRITIQUE_MAX_TOTAL:]
+                log["critique_retrieved"] += len(new_recs)
+                _emit(emit, {"type": "critique_retrieval", "paper": paper["pmcid"], "round": round_no,
+                             "added": [{"record_id": r.record_id, "source": (r.structured or {}).get("title", ""),
+                                        "text": r.text[:240]} for r in new_recs]})
+            hyps = P.generate(h, paper_items, base_bg + critique_bg, allowed, previous=hyps, critique=reviews)
     log["n_rounds"] = len(log["rounds"])
     return log
 
@@ -564,13 +642,20 @@ def run_m2(h: H.Harness, papers: list[dict[str, Any]], max_rounds: int = 5,
     # Stage 0: Existing literature solutions
     existing = existing_solutions(h, papers, emit)
 
-    # Stage 1: Per-paper generate -> critique (DeepSeek-V4-Pro) -> revise
+    # Stage 1: Per-paper generate -> critique (grok-4-20-reasoning_1) -> bounded sound-failure retrieval -> revise
     _emit(emit, {"type": "stage", "stage": "loops",
-                 "text": f"generate → DeepSeek-V4-Pro critique → revise, {len(papers)} papers in parallel"})
+                 "text": f"generate → {CRITIC_DEPLOY} critique → revise, {len(papers)} papers in parallel"})
+    # Pre-load passages from all N papers once in memory for zero-latency cross-paper critique retrieval
+    all_paper_recs: list[RetrievalRecord] = []
+    for p in papers:
+        try:
+            all_paper_recs.extend(P.paper_text(p))
+        except Exception:  # noqa: BLE001
+            pass
 
     def safe(paper: dict[str, Any]) -> dict[str, Any]:
         try:
-            return per_paper_m2(h, paper, max_rounds)
+            return per_paper_m2(h, paper, max_rounds, other_pool=all_paper_recs, emit=emit)
         except H.TargetLeak:
             raise
         except Exception as error:  # noqa: BLE001

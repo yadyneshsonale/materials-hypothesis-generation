@@ -170,6 +170,35 @@ class M2PipelineTests(unittest.TestCase):
         self.assertEqual(report["novelty"]["status"], "novel")
         self.assertTrue(any(m == "critic_ds" for _, m in h.calls_log))
 
+    def test_critique_retrieve_triggers_only_on_sound_failures_and_respects_cap(self) -> None:
+        other_pool = [
+            RetrievalRecord("PMC2::web::001::res", "PMC2", "2022-01-01", "web:results",
+                            "Boron segregation to grain boundaries improves cohesion in CoCrFeNi alloys.",
+                            {"title": "Other Paper"}),
+            RetrievalRecord("PMC1::web::001::res", "PMC1", "2022-01-01", "web:results",
+                            "Same paper boron segregation should be excluded.", {"title": "Same Paper"}),
+        ]
+        txt_rec = RetrievalRecord("TXT::doitpoms::gb::001", "TXT::doitpoms::gb", "2020-01-01", "text:doitpoms",
+                                  "Grain boundary cohesion and segregation thermodynamics in metals.",
+                                  {"title": "DoITPoMS GB"})
+        orig_txt = P.text_records
+        P.text_records = lambda q, p, c, n=8: [txt_rec]
+        try:
+            h = _StubHarness("q", "2024-06-01", lambda *a: {})
+            # 1. Only testable failed -> must NOT retrieve anything
+            only_testable = [{"sound": {"pass": True, "reason": "ok"}, "testable": {"pass": False, "reason": "no control"},
+                              "beyond_paper": {"pass": True, "reason": "ok"}, "fix": "add control"}]
+            self.assertEqual(M2._critique_retrieve(h, "PMC1", only_testable, other_pool, set(), set()), [])
+
+            # 2. Sound failed -> retrieves 1 from OTHER paper (not PMC1) + 1 from textbook = 2 max
+            sound_fail = [{"sound": {"pass": False, "reason": "boron grain boundary cohesion unsupported"},
+                           "testable": {"pass": True, "reason": "ok"},
+                           "beyond_paper": {"pass": True, "reason": "ok"}, "fix": "check grain boundary segregation"}]
+            got = M2._critique_retrieve(h, "PMC1", sound_fail, other_pool, set(), set())
+            self.assertEqual([r.record_id for r in got], ["PMC2::web::001::res", "TXT::doitpoms::gb::001"])
+        finally:
+            P.text_records = orig_txt
+
 
 if __name__ == "__main__":
     unittest.main()

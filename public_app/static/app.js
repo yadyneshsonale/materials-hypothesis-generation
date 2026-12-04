@@ -218,6 +218,11 @@ const short = (t, n = 260) => { t = String(t ?? ""); return t.length > n ? t.sli
 function formatChatMessages(messages, isSynth = false) {
   let round = 0;
   return messages.map(m => {
+    if (m.kind === "retrieval") {
+      const items = (m.added || []).map(a => `<code>${esc(a.record_id)}</code> (${esc(a.source || "passage")})`).join(" · ");
+      return `<div class="note">Retrieved ${m.added.length} extra passage${m.added.length > 1 ? "s" : ""} for round ${esc(m.round + 1)}
+        after soundness critique: ${items}</div>`;
+    }
     const head = `<span class="muted">${esc(m.model || "")} · ${esc(m.seconds)} s</span>`;
     if (m.kind === "generator") {
       const label = isSynth ? "Cross-paper synthesizer" : "Generator";
