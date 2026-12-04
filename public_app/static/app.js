@@ -99,24 +99,26 @@ function newQuestion() {
   current = null; pollGen++; events = []; lastJob = null;
   history.replaceState(null, "", location.pathname);
   $("query").value = ""; setFormLocked(false);
-  $("statusCard").hidden = true; $("rateCard").hidden = true;
+  $("statusCard").hidden = true; $("stepsCard").hidden = true; $("rateCard").hidden = true;
   $("final").innerHTML = '<p class="empty">Ask a question to see the agents\' hypothesis.</p>';
   $("papers").innerHTML = '<p class="empty">No papers yet.</p>'; $("retrieval").innerHTML = "";
   $("events").innerHTML = '<p class="empty">No interactions yet.</p>'; $("convSummary").textContent = "";
-  $("chat").innerHTML = '<p class="empty">No messages yet.</p>'; $("ownerCard").hidden = true;
+  $("chat").innerHTML = '<p class="empty">No messages yet.</p>'; $("synthChat").innerHTML = '<p class="empty">Not run yet.</p>';
+  $("stepper").innerHTML = ""; $("ownerCard").hidden = true;
   estimate();
 }
 
 function openRun(id) {
   showTab("ask");
-  current = id; events = []; lastJob = null; papersById = {}; chatState = {paper: null, n: -1};
-  $("chat").innerHTML = '<p class="empty">No messages yet.</p>'; $("ownerCard").hidden = true;
+  current = id; events = []; lastJob = null; papersById = {}; chatState = {paper: null, n: -1}; synthState = {n: -1};
+  $("chat").innerHTML = '<p class="empty">No messages yet.</p>'; $("synthChat").innerHTML = '<p class="empty">Not run yet.</p>';
+  $("ownerCard").hidden = true;
   const gen = ++pollGen;
   history.replaceState(null, "", "#" + id);
   setFormLocked(true);
   $("final").innerHTML = '<p class="empty">Loading…</p>';
   $("papers").innerHTML = '<p class="empty">Searching…</p>'; $("events").innerHTML = ""; $("retrieval").innerHTML = "";
-  $("statusCard").hidden = false; $("rateCard").hidden = true; $("rateMsg").textContent = "";
+  $("statusCard").hidden = false; $("stepsCard").hidden = false; $("rateCard").hidden = true; $("rateMsg").textContent = "";
   delete $("rateCard").dataset.filled;
   poll(gen, true);
 }
@@ -141,7 +143,7 @@ async function poll(gen, first) {
         : '<br><span class="muted">Not rated by the user.</span>'}`;
     $("backAll").onclick = e => { e.preventDefault(); pollGen++; showTab("all"); };
   }
-  renderStatus(job); renderPapers(job); renderEvents(); renderFinal(job);
+  renderStatus(job); renderPapers(job); renderSteps(job); renderEvents(); renderFinal(job);
   if (job.status === "done" && job.mine !== false) showRating(job);
   if (["queued", "running"].includes(job.status)) poll(gen, false);
 }
@@ -201,21 +203,49 @@ function renderPapers(job) {
     `</table>`;
 }
 
-// ------------------------------------------------------------------ conversation
-let convView = "chat", chatState = {paper: null, n: -1}, chatBusy = false, chatPending = false;
-$("showConv").onchange = () => { $("convBox").hidden = !$("showConv").checked; renderEvents(); };
+// ------------------------------------------------------------------ intermediate steps & conversation
+let chatState = {paper: null, n: -1}, chatBusy = false, chatPending = false;
+let synthState = {n: -1}, synthBusy = false;
 $("fRole").onchange = $("fPaper").onchange = () => renderEvents();
 $("cPaper").onchange = () => { chatState.n = -1; renderChat(); };
-document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => {
-  convView = b.dataset.view;
-  document.querySelectorAll("[data-view]").forEach(x => x.classList.toggle("on", x === b));
-  document.querySelectorAll(".chatOnly, #cPaperBox").forEach(e => e.hidden = convView !== "chat");
-  document.querySelectorAll(".rawOnly").forEach(e => e.hidden = convView !== "raw");
-  renderEvents();
-});
+$("step-perpaper").addEventListener("toggle", () => $("step-perpaper").open && renderChat());
+$("step-synth").addEventListener("toggle", () => $("step-synth").open && renderSynthChat());
+$("step-raw").addEventListener("toggle", () => $("step-raw").open && renderEvents());
 
 const CRIT = [["sound", "sound"], ["testable", "testable"], ["beyond_paper", "beyond paper"]];
 const short = (t, n = 260) => { t = String(t ?? ""); return t.length > n ? t.slice(0, n) + "…" : t; };
+
+function formatChatMessages(messages, isSynth = false) {
+  let round = 0;
+  return messages.map(m => {
+    const head = `<span class="muted">${esc(m.model || "")} · ${esc(m.seconds)} s</span>`;
+    if (m.kind === "generator") {
+      const label = isSynth ? "Cross-paper synthesizer" : "Generator";
+      const what = m.role.endsWith("_revise") ? `revised hypotheses for round ${round + 1}` :
+        round ? "new hypotheses" : (isSynth ? "cross-paper hypotheses" : "first hypotheses");
+      return `<div class="msg gen"><div class="who"><b>${label}</b> · ${what} · ${head}</div>` +
+        (m.hypotheses.length ? m.hypotheses.map((h, i) => `<div class="item"><span class="lbl">H${i + 1}</span>${esc(h.hypothesis)}
+          ${(h.source_papers || []).length ? `<div class="sub"><b>Combines:</b> ${h.source_papers.map(p => "P" + (papersById[p] ?? p)).join(" + ")}</div>` : ""}
+          ${h.intervention ? `<div class="sub"><b>Intervention:</b> ${esc(short(h.intervention))}</div>` : ""}
+          ${h.what_is_new ? `<div class="sub"><b>What is new:</b> ${esc(short(h.what_is_new))}</div>` : ""}
+          <details><summary>full hypothesis</summary>${hypBlock(h)}</details></div>`).join("")
+          : '<div class="muted">(no valid hypotheses in this reply)</div>') + "</div>";
+    }
+    round += 1;
+    const found = ["paper_did", "paper_reported", "paper_proposed"].some(k => (m[k] || []).length);
+    const accepted = m.reviews.filter(r => r.accepted).length;
+    return `<div class="msg crit"><div class="who"><b>Critic</b> · round ${round} review · ${head}</div>` +
+      (found ? `<details style="margin:0 0 4px"><summary>What the critic found in the paper</summary>${
+        [["paper_did", "Did"], ["paper_reported", "Reported"], ["paper_proposed", "Proposed as future work"]].map(([k, l]) =>
+          (m[k] || []).length ? `<b>${l}:</b><ul>${m[k].map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "").join("")}</details>` : "") +
+      m.reviews.map(r => `<div class="item"><span class="lbl">${esc(r.id || "?")}</span>${CRIT.map(([k, l]) =>
+          `<span class="v ${r[k].pass ? "ok" : "bad"}">${r[k].pass ? "✓" : "✗"} ${l}</span>`).join("")}${r.accepted ? '<span class="acc-badge">accepted</span>' : ""}
+        ${CRIT.filter(([k]) => !r[k].pass && r[k].reason).map(([k, l]) => `<div class="sub"><b>${l}:</b> ${esc(r[k].reason)}</div>`).join("")}
+        ${!r.accepted && r.fix ? `<div class="sub"><b>Fix:</b> ${esc(r.fix)}</div>` : ""}
+        ${!r.accepted && r.evidence_quote ? `<details><summary>quoted evidence</summary>${esc(r.evidence_quote)}</details>` : ""}</div>`).join("") +
+      "</div>" + (accepted ? `<div class="note ok">${accepted} hypothesis${accepted > 1 ? "es" : ""} accepted in round ${round}</div>` : "");
+  });
+}
 
 async function renderChat() {
   const paper = $("cPaper").value;
@@ -237,33 +267,7 @@ async function renderChat() {
   const firstView = chatState.paper !== paper;
   chatState = {paper, n};
   const box = $("chat"), atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
-  let round = 0;
-  const msgs = data.messages.map(m => {
-    const head = `<span class="muted">${esc(m.model || "")} · ${esc(m.seconds)} s</span>`;
-    if (m.kind === "generator") {
-      const what = m.role === "generator_revise" ? `revised hypotheses for round ${round + 1}` :
-        round ? "new hypotheses" : "first hypotheses";
-      return `<div class="msg gen"><div class="who"><b>Generator</b> · ${what} · ${head}</div>` +
-        (m.hypotheses.length ? m.hypotheses.map((h, i) => `<div class="item"><span class="lbl">H${i + 1}</span>${esc(h.hypothesis)}
-          ${h.intervention ? `<div class="sub"><b>Intervention:</b> ${esc(short(h.intervention))}</div>` : ""}
-          ${h.what_is_new ? `<div class="sub"><b>What is new:</b> ${esc(short(h.what_is_new))}</div>` : ""}
-          <details><summary>full hypothesis</summary>${hypBlock(h)}</details></div>`).join("")
-          : '<div class="muted">(no valid hypotheses in this reply)</div>') + "</div>";
-    }
-    round += 1;
-    const found = ["paper_did", "paper_reported", "paper_proposed"].some(k => (m[k] || []).length);
-    const accepted = m.reviews.filter(r => r.accepted).length;
-    return `<div class="msg crit"><div class="who"><b>Critic</b> · round ${round} review · ${head}</div>` +
-      (found ? `<details style="margin:0 0 4px"><summary>What the critic found in the paper</summary>${
-        [["paper_did", "Did"], ["paper_reported", "Reported"], ["paper_proposed", "Proposed as future work"]].map(([k, l]) =>
-          (m[k] || []).length ? `<b>${l}:</b><ul>${m[k].map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "").join("")}</details>` : "") +
-      m.reviews.map(r => `<div class="item"><span class="lbl">${esc(r.id || "?")}</span>${CRIT.map(([k, l]) =>
-          `<span class="v ${r[k].pass ? "ok" : "bad"}">${r[k].pass ? "✓" : "✗"} ${l}</span>`).join("")}${r.accepted ? '<span class="acc-badge">accepted</span>' : ""}
-        ${CRIT.filter(([k]) => !r[k].pass && r[k].reason).map(([k, l]) => `<div class="sub"><b>${l}:</b> ${esc(r[k].reason)}</div>`).join("")}
-        ${!r.accepted && r.fix ? `<div class="sub"><b>Fix:</b> ${esc(r.fix)}</div>` : ""}
-        ${!r.accepted && r.evidence_quote ? `<details><summary>quoted evidence</summary>${esc(r.evidence_quote)}</details>` : ""}</div>`).join("") +
-      "</div>" + (accepted ? `<div class="note ok">${accepted} hypothesis${accepted > 1 ? "es" : ""} accepted in round ${round}</div>` : "");
-  });
+  const msgs = formatChatMessages(data.messages, false);
   const pp = lastJob?.result?.per_paper?.find(p => p.paper === paper);
   if (pp && !pp.n_accepted) msgs.push(`<div class="note bad">No hypothesis accepted after ${pp.n_rounds} rounds: this paper was dropped</div>`);
   else if (!pp && ["queued", "running"].includes(lastJob?.status) && !msgs.join("").includes("note ok"))
@@ -274,14 +278,174 @@ async function renderChat() {
   else if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
+async function renderSynthChat() {
+  const n = events.filter(e => e.type === "call" && ["synthesizer", "synthesizer_revise", "critic_synth"].includes(e.role)).length;
+  if (synthState.n === n && n > 0) return;
+  if (!n) {
+    $("synthChat").innerHTML = `<p class="empty">${lastJob?.status === "done" && !lastJob?.result?.m2_report
+      ? "Not part of this earlier run." : "No cross-paper synthesis messages yet."}</p>`;
+    return;
+  }
+  if (synthBusy) return;
+  synthBusy = true;
+  const run = current;
+  let data = null;
+  try { data = await api(`/api/runs/${run}/chat?paper=__synth__`); } catch (e) { /* ignore */ }
+  synthBusy = false;
+  if (!data || run !== current) return;
+  synthState = {n};
+  const msgs = formatChatMessages(data.messages, true);
+  $("synthChat").innerHTML = msgs.join("") || '<p class="empty">No cross-paper hypotheses produced.</p>';
+}
+
+function renderSteps(job) {
+  const r = job.result, m2 = r?.m2_report, ret = r?.retrieval || job.retrieval;
+  const calls = events.filter(e => e.type === "call");
+  const stages = events.filter(e => e.type === "stage").map(e => e.stage);
+  const hasRole = pfx => calls.some(c => c.role.startsWith(pfx));
+  const running = ["queued", "running"].includes(job.status);
+  const done = job.status === "done";
+  const legacy = done && !m2;
+  const lastStage = stages[stages.length - 1] || "";
+
+  const planOk = Boolean(ret?.plan) || hasRole("search_planner");
+  const retOk = Boolean((r?.papers || job.papers || []).length);
+  const exOk = Boolean(m2?.existing_solutions) || hasRole("existing_solutions");
+  const ppCalls = calls.filter(c => c.role.startsWith("generator") || c.role === "critic");
+  const ppOk = Boolean(r?.per_paper?.length) || (hasRole("synthesizer") || hasRole("narrow"));
+  const synthCalls = calls.filter(c => ["synthesizer", "synthesizer_revise", "critic_synth"].includes(c.role));
+  const synthOk = Boolean(m2) || hasRole("narrow");
+  const tournOk = Boolean(r?.tournament && Object.keys(r.tournament).length) || hasRole("novelty_query");
+  const novOk = Boolean(m2?.novelty_checks?.length) || hasRole("final_enricher");
+  const enrOk = Boolean(m2?.scientific_basis);
+
+  const st = (isDone, isActive, isSkip = false) => isSkip ? "skip" : isDone ? "done" : (running && isActive ? "active" : "pending");
+  const steps = [
+    {id: "plan", num: "1", label: "Search plan", state: st(planOk, lastStage === "plan"),
+     meta: ret?.plan ? `${Object.keys(ret.plan.groups || {}).length} groups · ${(ret.plan.searches || []).length} searches` : ""},
+    {id: "retrieve", num: "2", label: "Retrieve & screen", state: st(retOk, ["search", "screen", "select"].includes(lastStage)),
+     meta: ret ? `${ret.found} found → ${ret.screened} screened → ${(r?.papers || job.papers || []).length} read` : ""},
+    {id: "existing", num: "3", label: "Existing solutions", state: st(exOk, lastStage === "existing", legacy),
+     meta: m2?.existing_solutions ? `${(m2.existing_solutions.known_solutions || []).length} found` : (legacy ? "n/a" : "")},
+    {id: "perpaper", num: "4", label: "Per-paper chat", state: st(ppOk, lastStage === "loops"),
+     meta: ppCalls.length ? `${ppCalls.length} calls${r?.summary ? ` · ${r.summary.accepted} accepted` : ""}` : ""},
+    {id: "synth", num: "5", label: "Cross-paper", state: st(synthOk, lastStage === "synthesize", legacy),
+     meta: legacy ? "n/a" : (r?.summary ? `${r.summary.multi_paper_accepted || 0} accepted` : (synthCalls.length ? `${synthCalls.length} calls` : ""))},
+    {id: "tournament", num: "6", label: "Tournament", state: st(tournOk, lastStage === "tournament"),
+     meta: r?.matches ? `${r.matches.length} matches` : (calls.filter(c => c.role === "narrow").length ? `${calls.filter(c => c.role === "narrow").length} calls` : "")},
+    {id: "novelty", num: "7", label: "Novelty check", state: st(novOk, lastStage === "novelty", legacy),
+     meta: m2?.novelty_checks ? `${m2.novelty_checks.length} checked` : (legacy ? "n/a" : "")},
+    {id: "enrich", num: "8", label: "Final synthesis", state: st(enrOk, lastStage === "enrich", legacy),
+     meta: m2?.papers_cited ? `${m2.papers_cited.length} papers` : (legacy ? "n/a" : "")},
+  ];
+
+  // Top clickable stepper pills
+  const icon = s => s === "done" ? "✓" : s === "active" ? "●" : s === "skip" ? "–" : "○";
+  $("stepper").innerHTML = steps.map(s => `<button type="button" class="pill ${s.state}" data-jump="${s.id}">
+    <span>${icon(s.state)}</span><b>${s.num}.</b> ${s.label}${s.meta ? ` <span class="muted">(${esc(s.meta)})</span>` : ""}</button>`).join("");
+  $("stepper").querySelectorAll("[data-jump]").forEach(b => b.onclick = () => {
+    const el = $(`step-${b.dataset.jump}`);
+    if (!el) return;
+    el.open = true;
+    el.scrollIntoView({behavior: "smooth", block: "start"});
+  });
+
+  // Update each accordion card header state & metadata
+  steps.forEach(s => {
+    const card = $(`step-${s.id}`);
+    if (!card) return;
+    card.classList.remove("done", "active", "skip");
+    if (s.state !== "pending") card.classList.add(s.state);
+    card.querySelector(".step-meta").textContent = s.meta || (s.state === "active" ? "running…" : "");
+  });
+  const rawMeta = $("step-raw")?.querySelector(".step-meta");
+  if (rawMeta) rawMeta.textContent = `${calls.length} calls`;
+
+  // Body 1: Search plan
+  if (ret?.plan) {
+    const groups = Object.entries(ret.plan.groups || {});
+    $("body-plan").innerHTML = `<div class="group-grid">${groups.map(([k, v]) => `<div class="group-box"><b>${esc(k)}</b>
+      ${(v || []).map(p => `<span class="tag">${esc(p)}</span>`).join("")}</div>`).join("")}</div>
+      <div class="small"><b>Planned searches (${(ret.plan.searches || []).length}):</b>
+      ${(ret.plan.searches || []).map(s => `<span class="tag">${esc(s.join(" AND "))}</span>`).join("")}</div>`;
+  } else {
+    const pc = calls.find(c => c.role.startsWith("search_planner"));
+    $("body-plan").innerHTML = pc ? `<p class="muted">${esc(pc.summary)} (${esc(pc.seconds)} s)</p>`
+                                  : '<p class="empty">Waiting for search planner…</p>';
+  }
+
+  // Body 3: Existing solutions
+  if (m2?.existing_solutions) {
+    const ex = m2.existing_solutions;
+    $("body-existing").innerHTML = `<p><span class="tag ${ex.already_solved ? "ok" : ""}">${ex.already_solved
+      ? "Already solved in retrieved papers" : "Open / partial solutions"}</span></p>
+      ${ex.summary ? `<p>${esc(ex.summary)}</p>` : ""}
+      ${(ex.known_solutions || []).length ? `<ul>${ex.known_solutions.map(k => `<li><b>${esc(k.paper || k.pmcid || "Paper")}:</b>
+        ${esc(k.solution)} — <i>Outcome:</i> ${esc(k.outcome)}${k.limitations ? ` <span class="muted">(${esc(k.limitations)})</span>` : ""}</li>`).join("")}</ul>`
+        : '<p class="muted">No direct existing solutions listed.</p>'}`;
+  } else {
+    $("body-existing").innerHTML = `<p class="empty">${legacy ? "Not part of this earlier run." : "Waiting…"}</p>`;
+  }
+
+  // Body 6: Tournament
+  if (r?.ranked?.length) {
+    const byLbl = Object.fromEntries(r.ranked.map(h => [h.label, h]));
+    const standings = `<table><tr><th>Rank</th><th>ID</th><th>Origin</th><th>Score</th><th>Hypothesis</th></tr>` +
+      r.ranked.map((h, i) => `<tr><td>#${i + 1}</td><td><b>${esc(h.label)}</b></td>
+        <td>${h.origin === "multi_paper" ? '<span class="tag ok">cross-paper</span>' : `P${papersById[h.paper] ?? "?"}`}</td>
+        <td class="small">${esc(points(r, h, i))}</td><td>${esc(short(h.fields.hypothesis, 180))}</td></tr>`).join("") + `</table>`;
+    const matches = (r.matches || []).length ? `<h4 style="margin:12px 0 6px;font-size:13.5px">Match-by-match results (${r.matches.length})</h4>` +
+      r.matches.map((m, i) => {
+        const resTxt = m.result === 1 ? `${esc(m.a)} won both orders` : m.result === 0 ? `${esc(m.b)} won both orders` : "Split / tie (0.5 each)";
+        return `<div class="match-card"><div class="small"><b>Match ${i + 1}:</b> ${esc(m.a)} vs ${esc(m.b)} · <span class="tag">${resTxt}</span></div>
+          ${(m.reasons || []).map((rs, k) => `<div class="small muted" style="margin-top:3px"><b>Order ${k + 1} (${rs.a_first ? `${esc(m.a)} first` : `${esc(m.b)} first`}) → picked ${esc(rs.winner)}:</b> ${esc(rs.reason)}</div>`).join("")}</div>`;
+      }).join("") : '<p class="muted small">Single candidate — no pairwise matches needed.</p>';
+    $("body-tournament").innerHTML = standings + matches;
+  } else {
+    const nc = calls.filter(c => c.role === "narrow");
+    $("body-tournament").innerHTML = nc.length ? `<ul>${nc.map(c => `<li class="small">${esc(c.summary)} (${esc(c.seconds)} s)</li>`).join("")}</ul>`
+                                               : '<p class="empty">Waiting for tournament…</p>';
+  }
+
+  // Body 7: Novelty verification (all top-3 checked candidates)
+  if (m2?.novelty_checks?.length) {
+    $("body-novelty").innerHTML = m2.novelty_checks.map(nv => {
+      const cls = nv.status === "novel" ? "ok" : nv.status === "already_reported" ? "bad" : "";
+      return `<div class="nv-card ${cls}"><div><b>Candidate ${esc(nv.label || "?")}</b> <span class="tag ${cls}">${esc(nv.status)}</span>
+        <span class="muted small">· ${nv.papers_checked || 0} papers checked</span></div>
+        <p class="small">${esc(nv.summary || "")}</p>
+        <div class="muted small">Queries: ${esc((nv.queries || []).join(" | "))}</div>
+        ${(nv.closest_prior_work || []).length ? `<details style="margin-top:4px"><summary class="small">Closest prior work (${nv.closest_prior_work.length})</summary>
+          <ul class="small">${nv.closest_prior_work.map(w => `<li><b>${esc(w.title)}</b> (${esc(w.year || "")}, <code>${esc(w.id || "")}</code>) — ${esc(w.relation)}</li>`).join("")}</ul></details>` : ""}</div>`;
+    }).join("");
+  } else {
+    const nvc = calls.filter(c => c.role.startsWith("novelty_"));
+    $("body-novelty").innerHTML = nvc.length ? `<ul>${nvc.map(c => `<li class="small"><b>${esc(c.role)}:</b> ${esc(c.summary)}</li>`).join("")}</ul>`
+                                             : `<p class="empty">${legacy ? "Not part of this earlier run." : "Waiting…"}</p>`;
+  }
+
+  // Body 8: Final synthesis
+  if (m2?.scientific_basis) {
+    const fc = calls.find(c => c.role === "final_enricher");
+    $("body-enrich").innerHTML = `<p>Synthesized across <b>${(m2.papers_cited || []).length} papers</b> (${esc((m2.papers_cited || []).join(", "))})
+      ${fc ? `using ${esc(fc.model)} in ${esc(fc.seconds)} s` : ""}. Built Sections 2–5 (multi-paper scientific basis, experimental approach,
+      validity protocol &amp; pitfalls, and literature-anchored uncertainty). <a href="#final">Jump to final hypothesis ↑</a></p>`;
+  } else {
+    $("body-enrich").innerHTML = `<p class="empty">${legacy ? "Not part of this earlier run." : "Waiting…"}</p>`;
+  }
+
+  // Refresh open chats live
+  if ($("step-perpaper").open) renderChat();
+  if ($("step-synth").open) renderSynthChat();
+}
+
 function renderEvents() {
   const calls = events.filter(e => e.type === "call");
   const byRole = {};
   calls.forEach(e => { const k = e.role.replace(/_retry$/, ""); byRole[k] = (byRole[k] || 0) + 1; });
   $("convSummary").textContent = calls.length ? `${calls.length} model calls: ` +
     Object.entries(byRole).map(([k, v]) => `${v} ${k}`).join(", ") : "";
-  if (!$("showConv").checked) return;
-  if (convView === "chat") { renderChat(); return; }
+  if (!$("step-raw").open) return;
   const role = $("fRole").value, paper = $("fPaper").value;
   const shown = events.filter(e => e.type === "stage" ? (!role && !paper)
     : e.type === "call" && (!role || e.role.startsWith(role)) && (!paper || e.paper === paper));

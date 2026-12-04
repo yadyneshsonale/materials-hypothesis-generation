@@ -39,6 +39,7 @@
     <div id="status"><span>Status: <b id="st">–</b></span><span>Stage: <b id="stage">–</b></span>
       <span>Elapsed: <b id="elapsed">–</b></span><span>Model calls: <b id="calls">0</b></span></div>
     <div class="bar" id="bar"><div></div></div>
+    <div id="stepper" class="stepper"></div>
     <div id="error" class="bad"></div>
   </section>
 
@@ -56,31 +57,66 @@
     <div class="row"><button id="saveRating">Save rating</button><span id="rateMsg" class="muted"></span></div>
   </section>
 
-  <section class="card">
-    <h2>Retrieved papers</h2>
-    <div id="retrieval" class="muted"></div>
-    <div id="papers"><p class="empty">No papers yet.</p></div>
-  </section>
-
-  <section class="card">
-    <h2>Agent conversation</h2>
-    <label class="toggle"><input type="checkbox" id="showConv"> Show the agents' conversation</label>
-    <div id="convBox" hidden>
-      <div class="filters" style="margin-top:8px">
-        <span class="seg"><button data-view="chat" class="on">Generator ↔ critic chat</button><button data-view="raw">All model calls</button></span>
-        <label id="cPaperBox">Paper<select id="cPaper"></select></label>
-        <label class="rawOnly" hidden>Agent<select id="fRole"><option value="">all</option><option>search_planner</option>
-          <option>screener</option><option>existing_solutions</option><option>generator</option><option>generator_revise</option>
-          <option>critic</option><option>synthesizer</option><option>critic_synth</option><option>narrow</option>
-          <option>novelty_query</option><option>novelty_verify</option><option>final_enricher</option></select></label>
-        <label class="rawOnly" hidden>Paper<select id="fPaper"><option value="">all</option></select></label>
-      </div>
-      <p class="muted small chatOnly">For each paper, the generator (left) proposes 3 hypotheses; the critic (right), who never sees
-        the question, checks each for being sound, testable and going beyond the paper; the generator revises until one passes.</p>
-      <div id="chat" class="chat chatOnly"><p class="empty">No messages yet.</p></div>
-      <div id="events" class="rawOnly" hidden><p class="empty">No interactions yet.</p></div>
+  <section class="card" id="stepsCard" hidden>
+    <div class="steps-head">
+      <h2>Intermediate pipeline steps</h2>
+      <span class="muted small" id="convSummary"></span>
     </div>
-    <div id="convSummary" class="muted small" style="margin-top:8px"></div>
+    <p class="muted small" style="margin:0 0 10px">Click any step above or below to inspect what the agents produced at each stage.</p>
+    <div id="stepsList" class="steps-list">
+      <details class="step-card" id="step-plan" data-step="plan"><summary><span class="step-num">1</span>
+        <b>Search plan</b> <span class="step-meta muted small"></span></summary><div class="step-body" id="body-plan"></div></details>
+
+      <details class="step-card" id="step-retrieve" data-step="retrieve"><summary><span class="step-num">2</span>
+        <b>Literature search &amp; relevance screening</b> <span class="step-meta muted small"></span></summary>
+        <div class="step-body">
+          <div id="retrieval" class="muted"></div>
+          <div id="papers"><p class="empty">No papers yet.</p></div>
+        </div></details>
+
+      <details class="step-card" id="step-existing" data-step="existing"><summary><span class="step-num">3</span>
+        <b>Existing literature solutions</b> <span class="step-meta muted small"></span></summary><div class="step-body" id="body-existing"></div></details>
+
+      <details class="step-card" id="step-perpaper" data-step="perpaper"><summary><span class="step-num">4</span>
+        <b>Per-paper generate ↔ critique chat</b> <span class="step-meta muted small"></span></summary>
+        <div class="step-body">
+          <div class="filters">
+            <label id="cPaperBox">Paper<select id="cPaper"></select></label>
+          </div>
+          <p class="muted small">For each paper, the generator (left) proposes 3 hypotheses; the critic (right), who never sees
+            the question, checks each for soundness, testability and going beyond the paper; the generator revises until one passes.</p>
+          <div id="chat" class="chat"><p class="empty">No messages yet.</p></div>
+        </div></details>
+
+      <details class="step-card" id="step-synth" data-step="synth"><summary><span class="step-num">5</span>
+        <b>Cross-paper synthesis ↔ critique</b> <span class="step-meta muted small"></span></summary>
+        <div class="step-body">
+          <p class="muted small">Combines complementary mechanisms from 2–3 distinct papers into cross-paper hypotheses, critiqued before entering the tournament.</p>
+          <div id="synthChat" class="chat"><p class="empty">Not run yet.</p></div>
+        </div></details>
+
+      <details class="step-card" id="step-tournament" data-step="tournament"><summary><span class="step-num">6</span>
+        <b>Pairwise tournament</b> <span class="step-meta muted small"></span></summary><div class="step-body" id="body-tournament"></div></details>
+
+      <details class="step-card" id="step-novelty" data-step="novelty"><summary><span class="step-num">7</span>
+        <b>Novelty verification (top 3)</b> <span class="step-meta muted small"></span></summary><div class="step-body" id="body-novelty"></div></details>
+
+      <details class="step-card" id="step-enrich" data-step="enrich"><summary><span class="step-num">8</span>
+        <b>Final multi-paper synthesis &amp; protocol</b> <span class="step-meta muted small"></span></summary><div class="step-body" id="body-enrich"></div></details>
+
+      <details class="step-card" id="step-raw" data-step="raw"><summary><span class="step-num">≡</span>
+        <b>All raw model calls</b> <span class="step-meta muted small"></span></summary>
+        <div class="step-body">
+          <div class="filters">
+            <label>Agent<select id="fRole"><option value="">all</option><option>search_planner</option>
+              <option>screener</option><option>existing_solutions</option><option>generator</option><option>generator_revise</option>
+              <option>critic</option><option>synthesizer</option><option>critic_synth</option><option>narrow</option>
+              <option>novelty_query</option><option>novelty_verify</option><option>final_enricher</option></select></label>
+            <label>Paper<select id="fPaper"><option value="">all</option></select></label>
+          </div>
+          <div id="events"><p class="empty">No interactions yet.</p></div>
+        </div></details>
+    </div>
   </section>
 </div>
 

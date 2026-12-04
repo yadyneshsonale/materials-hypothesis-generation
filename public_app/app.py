@@ -528,10 +528,16 @@ CHAT_DROP = ("supporting_evidence_ids", "conflicting_evidence_ids", "citation_va
 
 @app.get("/api/runs/{rid}/chat")
 def chat(request: Request, rid: str, paper: str) -> dict[str, Any]:
-    """One paper's generator and critic calls, in order, as compact chat messages."""
+    """One paper's generator and critic calls (or cross-paper synthesizer and critic_synth when paper='__synth__'),
+    in order, as compact chat messages."""
     own_run(request, rid)
-    rows = qall("SELECT seq, data FROM run_events WHERE run_id=? AND type='call' AND json_extract(data, '$.paper')=? "
-                "ORDER BY seq", rid, paper)
+    if paper == "__synth__":
+        rows = qall("SELECT seq, data FROM run_events WHERE run_id=? AND type='call' AND "
+                    "json_extract(data, '$.role') IN ('synthesizer','synthesizer_revise','critic_synth') "
+                    "ORDER BY seq", rid)
+    else:
+        rows = qall("SELECT seq, data FROM run_events WHERE run_id=? AND type='call' AND "
+                    "json_extract(data, '$.paper')=? ORDER BY seq", rid, paper)
     messages = []
     for row in rows:
         event = json.loads(row["data"])
@@ -539,11 +545,11 @@ def chat(request: Request, rid: str, paper: str) -> dict[str, Any]:
         out = event.get("output") if isinstance(event.get("output"), dict) else {}
         base = {"seq": row["seq"], "role": role, "model": event.get("model"), "seconds": event.get("seconds"),
                 "t": event.get("t")}
-        if role.startswith("generator"):
+        if role.startswith(("generator", "synthesizer")):
             hyps = [{k: v for k, v in h.items() if k not in CHAT_DROP} for h in out.get("hypotheses") or []
                     if isinstance(h, dict)]
             messages.append({**base, "kind": "generator", "hypotheses": hyps})
-        elif role == "critic":
+        elif role in ("critic", "critic_synth"):
             reviews = []
             for review in out.get("reviews") or []:
                 if not isinstance(review, dict):
@@ -557,7 +563,8 @@ def chat(request: Request, rid: str, paper: str) -> dict[str, Any]:
                                 "accepted": all(v["pass"] for v in verdict.values())})
             messages.append({**base, "kind": "critic", "reviews": reviews,
                              **{k: out.get(k) or [] for k in ("paper_did", "paper_reported", "paper_proposed")}})
-    return {"paper": paper, "messages": messages, "context": paper_context(rid, paper)}
+    return {"paper": paper, "messages": messages,
+            "context": None if paper == "__synth__" else paper_context(rid, paper)}
 
 
 def paper_context(rid: str, paper: str) -> dict[str, Any] | None:
